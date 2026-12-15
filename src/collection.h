@@ -2,8 +2,8 @@
 #define COLLECTION_H
 
 #include <cstdint>
+#include <map>
 #include <memory>
-#include <mutex>
 #include <regex>
 #include <string>
 #include <string_view>
@@ -11,8 +11,7 @@
 #include <vector>
 
 #include "datarecord.h"
-
-class SqliteStorage;
+#include "sqlitestorage.h"
 
 void appendJsonEscapedUtf8(std::string& out, std::string_view data);
 
@@ -23,7 +22,6 @@ public:
     using SessionMap = std::unordered_map<std::string, std::vector<DataRecord*>>;
 
     explicit Collection(std::string name, SqliteStorage* storage);
-    ~Collection();
 
     void insert(std::int64_t timestamp, std::string_view key, std::string_view data);
 
@@ -65,7 +63,16 @@ public:
     void clearDocument(std::string_view key);
     void deleteRecord(std::string_view key, std::int64_t ts);
     void deleteRecordsInRange(std::string_view key, std::int64_t fromTs, std::int64_t toTs);
-    void flushToDisk();
+    // Submit under the server lock to order writes against deletes. Wait without
+    // the lock, then finish under the lock. Only one flush runs at a time.
+    struct FlushBatch {
+        std::shared_ptr<const SqliteStorage::RecordBatch> rows;
+        std::future<SqliteStorage::WriteResult> completion;
+    };
+    bool startFlushPass();
+    FlushBatch beginFlush();
+    void finishFlush(const FlushBatch& batch, const SqliteStorage::WriteResult& result);
+    std::size_t unpersistedCount() const;
     void loadFromDisk();
     bool isEmpty() const {
         return m_data.empty();
@@ -82,8 +89,16 @@ private:
     std::unordered_map<std::string, RecordVector> m_data;
     std::unordered_map<std::string, std::string> m_key_value;
     SqliteStorage* m_storage = nullptr;
-    bool m_hasNewRecords = false;
-    std::mutex m_flushMutex;
+    // Unique pointers keep records stable across vector growth. Each record
+    // belongs to at most one index. Unsubmitted rows can still be updated.
+    struct PendingRecord {
+        const DataRecord* record;
+        bool submitted = false;
+    };
+    using DirtyIndex = std::unordered_map<std::string, std::map<std::int64_t, PendingRecord>>;
+    static void forget(DirtyIndex& index, const std::string& doc, std::int64_t from, std::int64_t to);
+    DirtyIndex m_dirty;
+    DirtyIndex m_flushing;
 };
 
 #endif // COLLECTION_H

@@ -1,13 +1,11 @@
 #include "collection.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <iostream>
 #include <iterator>
+#include <stdexcept>
 #include <utility>
-
-#include "sqlitestorage.h"
 
 void appendJsonEscapedUtf8(std::string& out, std::string_view data)
 {
@@ -84,12 +82,6 @@ Collection::Collection(std::string name, SqliteStorage* storage)
 {
 }
 
-Collection::~Collection()
-{
-    flushToDisk();
-    std::cerr << "Collection deleted from memory " << m_name << '\n';
-}
-
 void Collection::insert(std::int64_t timestamp, std::string_view key, std::string_view data)
 {
     insertInternal(timestamp, key, data, m_storage != nullptr);
@@ -99,43 +91,47 @@ void Collection::insertInternal(std::int64_t timestamp, std::string_view key, st
 {
     auto record = std::make_unique<DataRecord>();
     record->timestamp = timestamp;
-    record->data.assign(data.data(), data.size());
-    record->isNew = persistToStorage;
-    const bool shouldMarkNew = record->isNew;
-    std::string keyString(key);
-
-    auto it = m_data.find(keyString);
-    if (it == m_data.end())
-    {
-        RecordVector newVector;
-        newVector.push_back(std::move(record));
-        m_data.emplace(std::move(keyString), std::move(newVector));
-        if (shouldMarkNew)
-        {
-            m_hasNewRecords = true;
-        }
-        return;
-    }
-
+    record->data.assign(data);
+    auto it = m_data.try_emplace(std::string(key)).first;
     auto& records = it->second;
-    auto vecIt = std::lower_bound(records.begin(), records.end(), timestamp,
-                                  [](const std::unique_ptr<DataRecord>& a, std::int64_t b)
-                                  {
-                                      return a->timestamp < b;
-                                  });
-
-    if (vecIt != records.end() && (*vecIt)->timestamp == timestamp)
+    const DataRecord* current = record.get();
+    if (records.empty() || timestamp > records.back()->timestamp)
     {
-        *vecIt = std::move(record);
+        records.push_back(std::move(record));
     }
     else
     {
-        records.insert(vecIt, std::move(record));
+        auto pos = std::lower_bound(records.begin(), records.end(), timestamp,
+                                    [](const auto& a, std::int64_t b) { return a->timestamp < b; });
+        if ((*pos)->timestamp == timestamp)
+        {
+            auto doc = m_flushing.find(it->first);
+            if (doc != m_flushing.end())
+            {
+                auto pending = doc->second.find(timestamp);
+                if (pending != doc->second.end() && !pending->second.submitted)
+                {
+                    // Keep the row's place in this pass even on frequent overwrites.
+                    pending->second.record = current;
+                    *pos = std::move(record);
+                    return;
+                }
+                // A submitted snapshot is immutable. Its completion must not
+                // acknowledge this newer version, which goes into m_dirty.
+                forget(m_flushing, it->first, timestamp, timestamp);
+            }
+            *pos = std::move(record);
+        }
+        else
+        {
+            records.insert(pos, std::move(record));
+        }
     }
 
-    if (shouldMarkNew)
+    if (persistToStorage && !key.empty())
     {
-        m_hasNewRecords = true;
+        auto& pending = m_dirty[it->first];
+        pending.insert_or_assign(pending.end(), timestamp, PendingRecord{current});
     }
 }
 
@@ -300,6 +296,8 @@ void Collection::clearDocument(std::string_view key)
     auto it = m_data.find(std::string(key));
     if (it != m_data.end())
     {
+        m_dirty.erase(it->first);
+        m_flushing.erase(it->first);
         m_data.erase(it);
         std::cerr << "Document deleted from memory " << m_name << ':' << key << '\n';
     }
@@ -328,6 +326,8 @@ void Collection::deleteRecord(std::string_view key, std::int64_t ts)
         return;
     }
 
+    forget(m_dirty, it->first, ts, ts);
+    forget(m_flushing, it->first, ts, ts);
     records.erase(vecIt);
     if (records.empty())
     {
@@ -372,6 +372,8 @@ void Collection::deleteRecordsInRange(std::string_view key, std::int64_t fromTs,
         return;
     }
 
+    forget(m_dirty, it->first, fromTs, toTs);
+    forget(m_flushing, it->first, fromTs, toTs);
     records.erase(beginIt, endIt);
     if (records.empty())
     {
@@ -525,100 +527,150 @@ void Collection::appendAllKeysAsJsonArray(std::string& out) const
     out.push_back(']');
 }
 
-void Collection::flushToDisk()
+void Collection::forget(DirtyIndex& index, const std::string& doc, std::int64_t from, std::int64_t to)
 {
-    std::lock_guard<std::mutex> locker(m_flushMutex);
-    if (m_storage == nullptr || !m_hasNewRecords)
+    auto it = index.find(doc);
+    if (it == index.end())
     {
         return;
     }
-
-    const auto startedAt = std::chrono::steady_clock::now();
-    if (!m_storage->beginTransaction())
+    auto& records = it->second;
+    if (from == to)
     {
-        std::cerr << "Failed to start transaction for flushing collection " << m_name << '\n';
-        return;
+        records.erase(from);
     }
-
-    bool keepFlushing = false;
-    int count = 0;
-    for (auto& [doc, records] : m_data)
+    else
     {
-        for (auto& record : records)
+        records.erase(records.lower_bound(from), records.upper_bound(to));
+    }
+    if (records.empty())
+    {
+        index.erase(it);
+    }
+}
+
+bool Collection::startFlushPass()
+{
+    // A failed transaction leaves its entries here for the next pass.
+    if (m_flushing.empty())
+    {
+        m_flushing.swap(m_dirty);
+    }
+    else
+    {
+        m_flushing.merge(m_dirty);
+        for (auto& [doc, records] : m_dirty)
         {
-            if (!record->isNew || doc.empty())
+            m_flushing.at(doc).merge(records);
+        }
+        m_dirty.clear();
+    }
+    return !m_flushing.empty();
+}
+
+Collection::FlushBatch Collection::beginFlush()
+{
+    if (m_flushing.empty())
+    {
+        return {};
+    }
+    constexpr std::size_t batchRows = 4096;
+    constexpr std::size_t batchBytes = 4 * 1024 * 1024;
+    auto rows = std::make_shared<SqliteStorage::RecordBatch>();
+    rows->reserve(std::min(batchRows, m_flushing.begin()->second.size()));
+    std::size_t bytes = 0;
+    for (auto& [doc, records] : m_flushing)
+    {
+        for (auto& [ts, pending] : records)
+        {
+            const auto& data = pending.record->data;
+            const auto size = doc.size() + data.size();
+            if (rows->size() == batchRows || (!rows->empty() && bytes + size > batchBytes))
             {
-                continue;
+                return {rows, m_storage->upsertRecords(m_name, rows)};
             }
-            if (m_storage->upsertRecord(m_name, doc, record->timestamp, record->data))
-            {
-                record->isNew = false;
-                ++count;
-            }
-            else
-            {
-                std::cerr << "Failed to upsert record for collection " << m_name
-                          << " doc " << doc << " timestamp " << record->timestamp << '\n';
-                keepFlushing = true;
-            }
+            rows->push_back({doc, ts, data});
+            pending.submitted = true;
+            bytes += size;
         }
     }
+    return {rows, m_storage->upsertRecords(m_name, rows)};
+}
 
-    m_hasNewRecords = keepFlushing;
-    if (keepFlushing)
+void Collection::finishFlush(const FlushBatch& batch, const SqliteStorage::WriteResult& result)
+{
+    auto rejected = result.rejected.begin();
+    for (std::size_t i = 0; i < batch.rows->size(); ++i)
     {
-        m_hasNewRecords = false;
-        for (const auto& [doc, records] : m_data)
+        const auto& row = (*batch.rows)[i];
+        const bool retry = rejected != result.rejected.end() && *rejected == i;
+        if (retry)
         {
-            (void)doc;
-            for (const auto& record : records)
-            {
-                if (record->isNew)
-                {
-                    m_hasNewRecords = true;
-                    break;
-                }
-            }
-            if (m_hasNewRecords)
-            {
-                break;
-            }
+            ++rejected;
+        }
+        auto doc = m_flushing.find(row.document);
+        if (doc == m_flushing.end())
+        {
+            continue;
+        }
+        auto& pending = doc->second;
+        auto it = pending.find(row.timestamp);
+        if (it == pending.end())
+        {
+            continue; // deleted or overwritten after submission
+        }
+        if (i >= result.processed)
+        {
+            it->second.submitted = false;
+            continue;
+        }
+        if (retry)
+        {
+            // Defer only this row. Do not select it again in the current pass.
+            it->second.submitted = false;
+            m_dirty[row.document].insert(pending.extract(it));
+        }
+        else
+        {
+            pending.erase(it);
+        }
+        if (pending.empty())
+        {
+            m_flushing.erase(doc);
         }
     }
+}
 
-    if (!m_storage->commitTransaction())
+std::size_t Collection::unpersistedCount() const
+{
+    std::size_t count = 0;
+    for (const auto* index : {&m_dirty, &m_flushing})
     {
-        m_storage->rollbackTransaction();
+        for (const auto& entry : *index)
+        {
+            count += entry.second.size();
+        }
     }
-
-    const auto elapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::steady_clock::now() - startedAt).count();
-    std::cerr << "Flushed " << count << " new records to SQLite for collection "
-              << m_name << " in " << elapsedNs << " ns\n";
+    return count;
 }
 
 void Collection::loadFromDisk()
 {
-    if (m_storage == nullptr)
+    if (!m_storage)
     {
         return;
     }
-
-    std::cerr << "Loading collection from SQLite " << m_name << '\n';
+    m_dirty.clear();
+    m_flushing.clear();
     m_data.clear();
     m_key_value.clear();
-    m_hasNewRecords = false;
-
-    const auto records = m_storage->fetchRecords(m_name);
-    for (const auto& record : records)
+    if (!m_storage->forEachRecord(m_name, [this](auto doc, auto ts, auto data) {
+            insertInternal(ts, doc, data, false);
+        }) ||
+        !m_storage->forEachKeyValue(m_name, [this](auto key, auto value) {
+            m_key_value.emplace(key, value);
+        }))
     {
-        insertInternal(record.timestamp, record.document, record.data, false);
+        throw std::runtime_error("Failed to load collection " + m_name);
     }
-
-    const auto keyValues = m_storage->fetchKeyValues(m_name);
-    for (const auto& kv : keyValues)
-    {
-        m_key_value[kv.key] = kv.value;
-    }
-    std::cerr << "Done loading collection from SQLite " << m_name << '\n';
 }

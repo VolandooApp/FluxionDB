@@ -126,7 +126,17 @@ WebSocket::WebSocket(std::string masterKey, std::string dataFolder, int flushInt
 WebSocket::~WebSocket()
 {
     stopFlushThread();
-    flushToDisk();
+    if (m_storage)
+    {
+        flushCollections(*m_storage, m_databases, m_mutex, true);
+    }
+    for (const auto& [name, collection] : m_databases)
+    {
+        if (const auto count = collection->unpersistedCount())
+        {
+            std::cerr << "Shutdown: unpersisted records=" << count << " collection=" << name << '\n';
+        }
+    }
 }
 
 void WebSocket::startFlushThread()
@@ -145,7 +155,7 @@ void WebSocket::startFlushThread()
             }
             if (m_running.load())
             {
-                flushToDisk();
+                flushCollections(*m_storage, m_databases, m_mutex, false);
             }
         }
     });
@@ -158,22 +168,6 @@ void WebSocket::stopFlushThread()
     {
         m_flushThread.join();
     }
-}
-
-void WebSocket::flushToDisk()
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_storage == nullptr)
-    {
-        return;
-    }
-
-    for (auto& [key, value] : m_databases)
-    {
-        (void)key;
-        value->flushToDisk();
-    }
-    m_storage->checkpointWal(false);
 }
 
 void WebSocket::start(std::uint16_t port)
