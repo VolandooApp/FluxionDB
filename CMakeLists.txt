@@ -54,6 +54,7 @@ add_executable(fluxiondb
     src/deletemultiplerecords.cpp
     src/deleterecord.cpp
     src/deleterecordsrange.cpp
+    src/flush.cpp
     src/insertrequest.cpp
     src/keyvalue.cpp
     src/main.cpp
@@ -88,7 +89,7 @@ target_link_libraries(fluxiondb PRIVATE
 option(BUILD_TESTING "Build the storage regression tests" OFF)
 if(BUILD_TESTING)
     enable_testing()
-    add_executable(storage_tests tests/storage.cpp src/collection.cpp src/sqlitestorage.cpp)
+    add_executable(storage_tests tests/storage.cpp src/collection.cpp src/flush.cpp src/sqlitestorage.cpp)
     target_include_directories(storage_tests PRIVATE src)
     target_link_libraries(storage_tests PRIVATE SQLite::SQLite3 Threads::Threads)
     add_test(NAME storage COMMAND storage_tests)

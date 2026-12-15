@@ -70,7 +70,7 @@ public:
         std::future<SqliteStorage::WriteResult> completion;
     };
     bool startFlushPass();
-    FlushBatch beginFlush(bool shutdown = false);
+    FlushBatch beginFlush();
     void finishFlush(const FlushBatch& batch, const SqliteStorage::WriteResult& result);
     std::size_t unpersistedCount() const;
     void loadFromDisk();

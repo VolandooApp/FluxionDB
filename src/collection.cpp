@@ -568,7 +568,7 @@ bool Collection::startFlushPass()
     return !m_flushing.empty();
 }
 
-Collection::FlushBatch Collection::beginFlush(bool shutdown)
+Collection::FlushBatch Collection::beginFlush()
 {
     if (m_flushing.empty())
     {
@@ -587,14 +587,14 @@ Collection::FlushBatch Collection::beginFlush(bool shutdown)
             const auto size = doc.size() + data.size();
             if (rows->size() == batchRows || (!rows->empty() && bytes + size > batchBytes))
             {
-                return {rows, m_storage->upsertRecords(m_name, rows, shutdown)};
+                return {rows, m_storage->upsertRecords(m_name, rows)};
             }
             rows->push_back({doc, ts, data});
             pending.submitted = true;
             bytes += size;
         }
     }
-    return {rows, m_storage->upsertRecords(m_name, rows, shutdown)};
+    return {rows, m_storage->upsertRecords(m_name, rows)};
 }
 
 void Collection::finishFlush(const FlushBatch& batch, const SqliteStorage::WriteResult& result)

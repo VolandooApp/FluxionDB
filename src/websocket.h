@@ -11,7 +11,7 @@
 #include <thread>
 #include <unordered_map>
 
-#include "collection.h"
+#include "flush.h"
 #include "messagerequest.h"
 
 class SqliteStorage;
@@ -73,7 +73,6 @@ private:
     using ClientSender = void (*)(void* socket, std::string_view message, bool closeAfterSend);
 
     void processMessage(ClientInfo& client, void* socket, ClientSender sender, std::string_view message);
-    void flushToDisk(bool shutdown = false);
     void startFlushThread();
     void stopFlushThread();
 
@@ -124,7 +123,7 @@ private:
     int m_flushIntervalSeconds = 15;
 
     std::unique_ptr<SqliteStorage> m_storage;
-    std::unordered_map<std::string, std::unique_ptr<Collection>> m_databases;
+    CollectionMap m_databases;
     std::unordered_map<std::string, ApiKeyEntry> m_apiKeys;
     std::unordered_map<std::string, ClientInfo*> m_clients;
 

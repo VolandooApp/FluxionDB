@@ -4,7 +4,6 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
-#include <iterator>
 #include <unordered_set>
 
 namespace {
@@ -363,7 +362,7 @@ void SqliteStorage::writeLoop()
 }
 
 std::future<SqliteStorage::WriteResult> SqliteStorage::upsertRecords(
-    std::string_view collection, std::shared_ptr<const RecordBatch> rows, bool shutdown)
+    std::string_view collection, std::shared_ptr<const RecordBatch> rows)
 {
     std::size_t bytes = collection.size() + rows->capacity() * sizeof(StoredRecord);
     for (const auto& row : *rows)
@@ -372,8 +371,8 @@ std::future<SqliteStorage::WriteResult> SqliteStorage::upsertRecords(
     }
     auto completion = std::make_unique<std::promise<WriteResult>>();
     auto result = completion->get_future();
-    submitWrite([this, name = std::string(collection), rows = std::move(rows), shutdown]() {
-        return upsertRecordsNow(name, *rows, shutdown);
+    submitWrite([this, name = std::string(collection), rows = std::move(rows)]() {
+        return upsertRecordsNow(name, *rows);
     }, bytes, std::move(completion));
     return result;
 }
@@ -404,73 +403,69 @@ void SqliteStorage::runDeletes(const std::vector<WriteJob>& jobs)
 }
 
 SqliteStorage::WriteResult SqliteStorage::upsertRecordsNow(std::string_view collection,
-                                                           const RecordBatch& rows, bool shutdown)
+                                                           const RecordBatch& rows)
 {
     WriteResult result;
-    constexpr int retryDelaysMs[] = {25, 50, 100};
-    std::size_t nextRetry = 0;
-    // Keep retries and splits in this FIFO job so later deletes cannot overtake them.
+    // Keep splits in one FIFO job so later deletes cannot overtake them.
     const auto write = [&](auto& self, std::span<const StoredRecord> range) -> bool {
-        for (;;)
+        const auto attempt = writeRecordRange(collection, range);
+        result.code = attempt.code;
+        if (result.ok())
         {
-            result.code = writeRecordRange(collection, range);
-            if (result.ok())
-            {
-                result.processed += range.size();
-                return true;
-            }
-            if (!sqlite3_get_autocommit(m_db) && !execNow("ROLLBACK;"))
-            {
-                return false;
-            }
-            const int error = result.code & 0xff;
-            if (shutdown && (error == SQLITE_BUSY || error == SQLITE_LOCKED) &&
-                nextRetry < std::size(retryDelaysMs))
-            {
-                std::this_thread::sleep_for(std::chrono::milliseconds(retryDelaysMs[nextRetry++]));
-                continue;
-            }
-            if (result.code == SQLITE_CONSTRAINT_COMMITHOOK ||
-                (error != SQLITE_CONSTRAINT && error != SQLITE_TOOBIG && error != SQLITE_MISMATCH))
-            {
-                return false;
-            }
-            // Only split errors attributable to individual rows. Each successful
-            // subrange commits once, even if a later subrange hits a database error.
-            if (range.size() > 1)
-            {
-                const auto mid = range.size() / 2;
-                return self(self, range.first(mid)) && self(self, range.subspan(mid));
-            }
-            result.rejected.push_back(result.processed);
-            ++result.processed;
-            result.code = SQLITE_OK;
+            result.processed += range.size();
             return true;
         }
+        if (!sqlite3_get_autocommit(m_db) && !execNow("ROLLBACK;"))
+        {
+            return false;
+        }
+
+        // Deferred constraints surface at COMMIT and apply to the transaction.
+        // Only a bind or step failure on an individual row warrants splitting.
+        const int error = result.code & 0xff;
+        if (attempt.phase != WritePhase::Row ||
+            (error != SQLITE_CONSTRAINT && error != SQLITE_TOOBIG && error != SQLITE_MISMATCH))
+        {
+            return false;
+        }
+        if (range.size() > 1)
+        {
+            const auto mid = range.size() / 2;
+            return self(self, range.first(mid)) && self(self, range.subspan(mid));
+        }
+        result.rejected.push_back(result.processed);
+        ++result.processed;
+        result.code = SQLITE_OK;
+        return true;
     };
     write(write, rows);
     return result;
 }
 
-int SqliteStorage::writeRecordRange(std::string_view collection, std::span<const StoredRecord> rows)
+SqliteStorage::RangeResult SqliteStorage::writeRecordRange(std::string_view collection,
+                                                          std::span<const StoredRecord> rows)
 {
     Statement stmt(m_db, "INSERT OR REPLACE INTO records (ts, collection, doc, data) VALUES (?, ?, ?, ?)");
     if (!stmt || sqlite3_exec(m_db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK ||
         !bindText(stmt.get(), 2, collection))
     {
-        return sqlite3_extended_errcode(m_db);
+        return {sqlite3_extended_errcode(m_db), WritePhase::Setup};
     }
     for (const auto& row : rows)
     {
         if (sqlite3_bind_int64(stmt.get(), 1, row.timestamp) != SQLITE_OK ||
             !bindText(stmt.get(), 3, row.document) || !bindText(stmt.get(), 4, row.data) ||
-            !stepDone(stmt.get()) || sqlite3_reset(stmt.get()) != SQLITE_OK)
+            !stepDone(stmt.get()))
         {
-            return sqlite3_extended_errcode(m_db);
+            return {sqlite3_extended_errcode(m_db), WritePhase::Row};
+        }
+        if (sqlite3_reset(stmt.get()) != SQLITE_OK)
+        {
+            return {sqlite3_extended_errcode(m_db), WritePhase::Reset};
         }
     }
-    return sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK
-        ? SQLITE_OK : sqlite3_extended_errcode(m_db);
+    const int rc = sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr);
+    return {rc == SQLITE_OK ? SQLITE_OK : sqlite3_extended_errcode(m_db), WritePhase::Commit};
 }
 
 bool SqliteStorage::deleteRecord(std::string_view collection, std::string_view document, std::int64_t timestamp)

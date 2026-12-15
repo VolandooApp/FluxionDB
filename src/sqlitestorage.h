@@ -59,8 +59,7 @@ public:
     bool forEachRecord(std::string_view collection, const RecordVisitor& visit) const;
     bool forEachKeyValue(std::string_view collection, const KeyValueVisitor& visit) const;
 
-    std::future<WriteResult> upsertRecords(std::string_view collection, std::shared_ptr<const RecordBatch> rows,
-                                           bool shutdown);
+    std::future<WriteResult> upsertRecords(std::string_view collection, std::shared_ptr<const RecordBatch> rows);
     bool deleteRecord(std::string_view collection, std::string_view document, std::int64_t timestamp);
     bool deleteRecordsInRange(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs);
     bool deleteDocument(std::string_view collection, std::string_view document);
@@ -100,8 +99,13 @@ private:
     void runDeletes(const std::vector<WriteJob>& jobs);
     void logError(std::string_view context) const;
 
-    WriteResult upsertRecordsNow(std::string_view collection, const RecordBatch& rows, bool shutdown);
-    int writeRecordRange(std::string_view collection, std::span<const StoredRecord> rows);
+    enum class WritePhase { Setup, Row, Reset, Commit };
+    struct RangeResult {
+        int code;
+        WritePhase phase;
+    };
+    WriteResult upsertRecordsNow(std::string_view collection, const RecordBatch& rows);
+    RangeResult writeRecordRange(std::string_view collection, std::span<const StoredRecord> rows);
     bool deleteRecordNow(std::string_view collection, std::string_view document, std::int64_t timestamp);
     bool deleteRecordsInRangeNow(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs);
     bool deleteDocumentNow(std::string_view collection, std::string_view document);

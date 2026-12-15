@@ -1,4 +1,4 @@
-#include "collection.h"
+#include "flush.h"
 
 #include <chrono>
 #include <filesystem>
@@ -119,18 +119,26 @@ void testRollback()
             "CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);"
             "CREATE TRIGGER reject_commit AFTER INSERT ON records BEGIN INSERT INTO child VALUES(1); END;");
     Collection col("c", &store);
-    col.insert(1, "doc", "first");
-    col.insert(2, "doc", "second");
+    constexpr int batchSize = 4096;
+    for (int i = 1; i <= batchSize; ++i)
+    {
+        col.insert(i, "doc", "value");
+    }
+    auto* writer = StorageTestAccess::connection(store);
+    int rollbacks = 0;
+    sqlite3_rollback_hook(writer, [](void* data) { ++*static_cast<int*>(data); }, &rollbacks);
     col.startFlushPass();
     auto batch = col.beginFlush();
-    check(finish(col, batch).written() == 0 && col.unpersistedCount() == 2,
-          "deferred commit failure must retain both rows");
+    auto deferred = finish(col, batch);
+    sqlite3_rollback_hook(writer, nullptr, nullptr);
+    check(deferred.code == SQLITE_CONSTRAINT_FOREIGNKEY && !deferred.processed &&
+          deferred.rejected.empty() && rollbacks == 1 && col.unpersistedCount() == batchSize,
+          "deferred commit failure must roll back once without rejecting individual rows");
     int count = 0;
     check(store.forEachRecord("c", [&](auto, auto, auto) { ++count; }) && !count, "rollback all rows");
     db.exec("DROP TRIGGER reject_commit;");
     // A transaction-wide veto must keep the entire batch pending, without splitting.
     int commits = 0;
-    auto* writer = StorageTestAccess::connection(store);
     sqlite3_commit_hook(writer, [](void* data) {
         ++*static_cast<int*>(data);
         return 1;
@@ -139,14 +147,14 @@ void testRollback()
     auto veto = col.beginFlush();
     auto result = finish(col, veto);
     sqlite3_commit_hook(writer, nullptr, nullptr);
-    check(!result.ok() && commits == 1 && !result.processed && col.unpersistedCount() == 2,
+    check(!result.ok() && commits == 1 && !result.processed && col.unpersistedCount() == batchSize,
           "transaction failure was treated as a row rejection");
     col.insert(2, "doc", "replacement");
-    col.insert(3, "doc", "third");
-    check(flush(col) == 3, "retry and merge dirty records");
+    col.insert(batchSize + 1, "doc", "new");
+    check(flush(col) == batchSize + 1, "retry and merge dirty records");
     col.loadFromDisk();
-    auto rows = col.getAllRecordsForDocument("doc", 1, 3);
-    check(rows.size() == 3 && rows[1]->data == "replacement", "retry persisted stale values");
+    auto rows = col.getAllRecordsForDocument("doc", 1, batchSize + 1);
+    check(rows.size() == batchSize + 1 && rows[1]->data == "replacement", "retry persisted stale values");
 }
 
 void testRepeatedOverwrite()
@@ -206,7 +214,33 @@ void testRejectedRow()
     check(flush(col) == 1 && !col.unpersistedCount(), "isolated row not retried");
 }
 
-void testShutdownRetry(bool releaseLock)
+void testCommitFailureAfterSplit()
+{
+    TempDatabase db;
+    SqliteStorage store;
+    check(store.initialize(db.path.string()), "initialize");
+    db.exec("CREATE TABLE parent(id INTEGER PRIMARY KEY);"
+            "CREATE TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);"
+            "CREATE TRIGGER reject_row BEFORE INSERT ON records WHEN NEW.ts = 2 "
+            "BEGIN SELECT RAISE(ABORT, 'bad row'); END;"
+            "CREATE TRIGGER reject_commit AFTER INSERT ON records WHEN NEW.ts = 4 "
+            "BEGIN INSERT INTO child VALUES(1); END;");
+    Collection col("c", &store);
+    for (int i = 1; i <= 4; ++i)
+    {
+        col.insert(i, "doc", "value");
+    }
+    col.startFlushPass();
+    auto batch = col.beginFlush();
+    auto result = finish(col, batch);
+    check(result.code == SQLITE_CONSTRAINT_FOREIGNKEY && result.processed == 2 &&
+          result.rejected == std::vector<std::size_t>{1} && col.unpersistedCount() == 3,
+          "commit failure must leave the entire failed subrange pending");
+    db.exec("DROP TRIGGER reject_row; DROP TRIGGER reject_commit;");
+    check(flush(col) == 3 && col.unpersistedCount() == 0, "retry failed subrange and rejected row");
+}
+
+void testShutdownRetry(int collectionCount, int releaseOnAttempt)
 {
     TempDatabase db;
     SqliteStorage store;
@@ -218,42 +252,57 @@ void testShutdownRetry(bool releaseLock)
     struct Lock {
         sqlite3* other;
         int attempts = 0;
-        bool release = false;
+        int releaseOnAttempt = 0;
     } lock{other};
     auto* writer = StorageTestAccess::connection(store);
     sqlite3_busy_handler(writer, [](void* context, int) {
         auto& state = *static_cast<Lock*>(context);
-        ++state.attempts;
-        if (state.release)
+        if (++state.attempts == state.releaseOnAttempt)
         {
             sqlite3_exec(state.other, "ROLLBACK", nullptr, nullptr, nullptr);
         }
         return 0; // SQLite must surface SQLITE_BUSY even after releasing the lock.
     }, &lock);
 
-    Collection col("c", &store);
-    col.insert(1, "doc", "first");
-    col.insert(2, "doc", "second");
-    col.startFlushPass();
-    auto normal = col.beginFlush();
-    auto busy = finish(col, normal);
-    check(busy.code == SQLITE_BUSY && !busy.processed && lock.attempts == 1, "split or retried a busy batch");
-    lock.release = releaseLock;
-    lock.attempts = 0;
-    col.startFlushPass();
-    auto final = col.beginFlush(true);
-    auto result = finish(col, final);
-    sqlite3_busy_handler(writer, nullptr, nullptr);
-    if (releaseLock)
+    std::mutex mutex;
+    CollectionMap collections;
+    for (int i = 0; i < collectionCount; ++i)
     {
-        check(lock.attempts == 1 && result.written() == 2 && !col.unpersistedCount(), "shutdown retry failed");
-        col.loadFromDisk();
-        check(col.getAllRecordsForDocument("doc", 1, 2).size() == 2, "shutdown data lost");
+        const auto name = std::to_string(i);
+        auto col = std::make_unique<Collection>(name, &store);
+        col->insert(1, "doc", "first");
+        col->insert(2, "doc", "second");
+        collections.emplace(name, std::move(col));
+    }
+    auto& first = *collections.begin()->second;
+    first.startFlushPass();
+    auto normal = first.beginFlush();
+    auto busy = finish(first, normal);
+    check(busy.code == SQLITE_BUSY && !busy.processed && lock.attempts == 1, "split or retried a busy batch");
+    lock.releaseOnAttempt = releaseOnAttempt;
+    lock.attempts = 0;
+    const auto started = std::chrono::steady_clock::now();
+    flushCollections(store, collections, mutex, true);
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    sqlite3_busy_handler(writer, nullptr, nullptr);
+    if (releaseOnAttempt)
+    {
+        check(lock.attempts == releaseOnAttempt, "expected a temporary lock");
+        for (const auto& [name, col] : collections)
+        {
+            check(!col->unpersistedCount(), "earlier collection skipped after lock cleared");
+            col->loadFromDisk();
+            check(col->getAllRecordsForDocument("doc", 1, 2).size() == 2, "shutdown data lost");
+        }
     }
     else
     {
-        check(lock.attempts == 4 && result.code == SQLITE_BUSY && col.unpersistedCount() == 2,
-              "shutdown retry budget or outstanding count");
+        check(lock.attempts >= 2 && lock.attempts <= 4 && elapsed < 2s,
+              "shutdown lock retries must share one deadline");
+        for (const auto& [name, col] : collections)
+        {
+            check(col->unpersistedCount() == 2, "shutdown lost outstanding rows");
+        }
     }
 }
 
@@ -314,8 +363,10 @@ int main()
         testRollback();
         testRepeatedOverwrite();
         testRejectedRow();
-        testShutdownRetry(true);
-        testShutdownRetry(false);
+        testCommitFailureAfterSplit();
+        testShutdownRetry(1, 1);
+        testShutdownRetry(5, 2);
+        testShutdownRetry(1000, 0);
         testQueue(1, 1024);
         testQueue(10, 5);
     }

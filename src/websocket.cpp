@@ -126,7 +126,10 @@ WebSocket::WebSocket(std::string masterKey, std::string dataFolder, int flushInt
 WebSocket::~WebSocket()
 {
     stopFlushThread();
-    flushToDisk(true);
+    if (m_storage)
+    {
+        flushCollections(*m_storage, m_databases, m_mutex, true);
+    }
     for (const auto& [name, collection] : m_databases)
     {
         if (const auto count = collection->unpersistedCount())
@@ -152,7 +155,7 @@ void WebSocket::startFlushThread()
             }
             if (m_running.load())
             {
-                flushToDisk();
+                flushCollections(*m_storage, m_databases, m_mutex, false);
             }
         }
     });
@@ -165,78 +168,6 @@ void WebSocket::stopFlushThread()
     {
         m_flushThread.join();
     }
-}
-
-void WebSocket::flushToDisk(bool shutdown)
-{
-    if (!m_storage)
-    {
-        return;
-    }
-
-    // Limit this pass to the work present at its start, even under constant inserts.
-    std::vector<std::string> pending;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        for (const auto& [name, collection] : m_databases)
-        {
-            if (collection->startFlushPass())
-            {
-                pending.push_back(name);
-            }
-        }
-    }
-
-    for (const auto& name : pending)
-    {
-        const auto startedAt = std::chrono::steady_clock::now();
-        std::size_t written = 0;
-        while (true)
-        {
-            std::unique_lock<std::mutex> lock(m_mutex);
-            auto* collection = collectionFor(name, false);
-            if (!collection)
-            {
-                break;
-            }
-            auto batch = collection->beginFlush(shutdown);
-            if (!batch.rows)
-            {
-                break;
-            }
-            lock.unlock();
-            const auto result = batch.completion.get();
-            written += result.written();
-            lock.lock();
-            // The original collection may have been dropped while SQLite ran.
-            if (auto* current = collectionFor(name, false))
-            {
-                current->finishFlush(batch, result);
-            }
-            lock.unlock();
-            if (!result.rejected.empty())
-            {
-                const auto& first = batch.rows->at(result.rejected.front());
-                std::cerr << "SQLite rejected " << result.rejected.size() << " records in collection "
-                          << name << " firstDoc=" << first.document << " firstTs=" << first.timestamp << '\n';
-            }
-            if (!result.ok())
-            {
-                std::cerr << "Failed to flush collection " << name << " sqliteCode=" << result.code << '\n';
-                break;
-            }
-        }
-        if (written > 0)
-        {
-            const auto elapsed = std::chrono::steady_clock::now() - startedAt;
-            const auto stats = m_storage->queueStats();
-            std::cerr << "Flushed " << written << " records to SQLite for collection " << name
-                      << " in " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
-                      << " ms queuedJobs=" << stats.jobs << " queuedBytes=" << stats.bytes
-                      << " totalQueueWaits=" << stats.waits << '\n';
-        }
-    }
-    m_storage->checkpointWal(false);
 }
 
 void WebSocket::start(std::uint16_t port)
