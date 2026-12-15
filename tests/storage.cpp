@@ -3,7 +3,12 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
+#include <limits>
+#include <map>
+#include <random>
 #include <stdexcept>
+#include <utility>
 
 struct StorageTestAccess {
     static sqlite3* connection(SqliteStorage& storage) { return storage.m_db; }
@@ -64,6 +69,161 @@ std::size_t flush(Collection& col, std::size_t expectedRejected = 0)
         rejected += result.rejected.size();
         check(rejected <= expectedRejected, "retried rejected row in same pass");
     }
+}
+
+using History = std::map<std::int64_t, std::string>;
+constexpr auto minTs = std::numeric_limits<std::int64_t>::min();
+constexpr auto maxTs = std::numeric_limits<std::int64_t>::max();
+
+void checkHistory(Collection& col, const History& expected)
+{
+    const auto rows = col.getAllRecordsForDocument("doc", minTs, maxTs);
+    check(rows.size() == expected.size(), "history size");
+    std::size_t i = 0;
+    for (const auto& [ts, data] : expected)
+    {
+        check(rows[i]->timestamp == ts && rows[i]->data == data, "history order or value");
+        ++i;
+    }
+}
+
+void testMixedEdits()
+{
+    Collection col("c", nullptr);
+    History expected;
+    const auto put = [&](std::int64_t ts, std::string data) {
+        col.insert(ts, "doc", data);
+        expected[ts] = std::move(data);
+    };
+    const auto remove = [&](std::int64_t from, std::int64_t to) {
+        col.deleteRecordsInRange("doc", from, to);
+        expected.erase(expected.lower_bound(from), expected.upper_bound(to));
+    };
+    for (int ts = 3000; ts >= -3000; ts -= 2)
+    {
+        put(ts, std::to_string(ts));
+    }
+    put(minTs, "first");
+    put(maxTs, "last");
+    checkHistory(col, expected);
+
+    std::mt19937 random(17);
+    for (int i = 0; i < 6000; ++i)
+    {
+        const auto ts = static_cast<int>(random() % 6001) - 3000;
+        if (i % 31 == 0)
+        {
+            remove(ts, ts + static_cast<int>(random() % 40));
+        }
+        else if (i % 5 == 0)
+        {
+            col.deleteRecord("doc", ts);
+            expected.erase(ts);
+        }
+        else
+        {
+            put(ts, std::string(i % 81, static_cast<char>(i)));
+        }
+        auto* latest = col.getLatestRecordForDocument("doc", ts);
+        auto* earliest = col.getEarliestRecordForDocument("doc", ts);
+        check(latest && latest->timestamp == std::prev(expected.upper_bound(ts))->first, "latest in gap");
+        check(earliest && earliest->timestamp == expected.lower_bound(ts)->first, "earliest in gap");
+        if (i % 200 == 0) checkHistory(col, expected);
+    }
+    checkHistory(col, expected);
+    remove(-4000, 4000);
+    checkHistory(col, expected);
+    auto session = col.getSessionData(-1, 1);
+    check(session.count("doc") && session.at("doc").empty(), "session spanning a gap");
+    remove(minTs, maxTs);
+    check(col.isEmpty() && !col.getLatestRecordForDocument("doc", maxTs) &&
+          !col.getEarliestRecordForDocument("doc", minTs), "delete entire history");
+}
+
+void testRangeQueries()
+{
+    Collection col("c", nullptr);
+    for (int i = 1; i <= 1000; ++i)
+    {
+        col.insert(i, "doc", i % 200 ? "skip" : (i == 600 ? "match hidden" : "match"));
+    }
+    col.insert(700, "other", "match");
+    auto rows = col.getAllRecordsForDocument("doc", 127, 900, true, 300);
+    check(rows.size() == 300 && rows.front()->timestamp == 900 && rows.back()->timestamp == 601,
+          "bounded reverse query");
+    rows = col.getAllRecordsForDocument("doc", 127, 900, false, maxTs);
+    check(rows.size() == 774 && rows.front()->timestamp == 127 && rows.back()->timestamp == 900,
+          "inclusive range with oversized limit");
+    rows = col.getAllRecordsForDocument("doc", 201, 900, false, 2, "match", "hidden");
+    check(rows.size() == 2 && rows[0]->timestamp == 400 && rows[1]->timestamp == 800,
+          "apply limit after predicates");
+    const std::regex where("^match"), filter("hidden$"), doc("^do");
+    rows = col.getAllRecordsForDocument("doc", 1, 999, true, 2, {}, {}, &where, &filter);
+    check(rows.size() == 2 && rows[0]->timestamp == 800 && rows[1]->timestamp == 400,
+          "reverse regex query");
+    auto latest = col.getAllRecords(800, {}, 700, &doc, "match");
+    check(latest.size() == 1 && latest.at("doc")->timestamp == 800, "latest per matching document");
+    check(col.getAllRecords(799, "doc", 0, nullptr, "match").empty(), "filter only the latest");
+    auto session = col.getSessionData(200, 800);
+    check(session.size() == 2 && session.at("doc").size() == 601 &&
+          session.at("other").size() == 1, "session across documents");
+    check(col.getAllRecordsForDocument("doc", 900, 200).empty() && col.getSessionData(900, 200).empty(),
+          "inverted range");
+}
+
+void testPayloadRelease()
+{
+    Collection col("c", nullptr);
+    const std::string large(64 * 1024, 'x');
+    for (int i = 1; i <= 256; ++i)
+    {
+        col.insert(i, "doc", i == 1 || i == 3 ? large : "small");
+    }
+    col.insert(3, "doc", "updated");
+    col.deleteRecord("doc", 1);
+    auto rows = col.getAllRecordsForDocument("doc", 1, 3);
+    check(rows.size() == 2 && rows[0]->data == "small" && rows[1]->data == "updated",
+          "move survivors after deleting a large payload");
+    check(rows[0]->data.capacity() < large.size() && rows[1]->data.capacity() < large.size(),
+          "small values retained deleted or overwritten buffers");
+}
+
+void testRelocationDuringFlush()
+{
+    TempDatabase db;
+    SqliteStorage store;
+    check(store.initialize(db.path.string()), "initialize");
+    Collection col("c", &store);
+    History expected;
+    const auto put = [&](int ts, const std::string& data) {
+        col.insert(ts, "doc", data);
+        expected[ts] = data;
+    };
+    for (int ts = 2; ts <= 10000; ts += 2) put(ts, std::to_string(ts));
+    col.startFlushPass();
+    auto first = col.beginFlush();
+    check(first.rows && first.rows->size() == 4096, "first snapshot");
+
+    // Split and compact blocks containing both submitted and waiting rows.
+    for (int ts = 1; ts < 10000; ts += 2) put(ts, "backfill");
+    put(2, "next pass");
+    put(9000, "this pass");
+    col.deleteRecordsInRange("doc", 7800, 8620);
+    expected.erase(expected.lower_bound(7800), expected.upper_bound(8620));
+    col.deleteRecord("doc", 9002);
+    put(9002, "reinserted");
+    check(first.rows->front().data == "2" && finish(col, first).written() == 4096, "snapshot changed");
+    auto tail = col.beginFlush();
+    check(tail.rows && tail.rows->size() == 689, "wrong waiting rows");
+    for (const auto& row : *tail.rows)
+    {
+        check(row.timestamp > 8620 && row.timestamp % 2 == 0 && row.timestamp != 9002 &&
+              row.data == expected.at(row.timestamp), "stale pending record");
+    }
+    check(finish(col, tail).written() == 689 && !col.beginFlush().rows, "finish relocated rows");
+    check(flush(col) == 4592 && !col.unpersistedCount(), "missing newer writes");
+    col.loadFromDisk();
+    checkHistory(col, expected);
 }
 
 void testStreamingAndUpdates()
@@ -359,6 +519,10 @@ int main()
 {
     try
     {
+        testMixedEdits();
+        testRangeQueries();
+        testPayloadRelease();
+        testRelocationDuringFlush();
         testStreamingAndUpdates();
         testRollback();
         testRepeatedOverwrite();
