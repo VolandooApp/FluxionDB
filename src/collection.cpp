@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <iostream>
-#include <iterator>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -89,74 +89,49 @@ void Collection::insert(std::int64_t timestamp, std::string_view key, std::strin
 
 void Collection::insertInternal(std::int64_t timestamp, std::string_view key, std::string_view data, bool persistToStorage)
 {
-    auto record = std::make_unique<DataRecord>();
-    record->timestamp = timestamp;
-    record->data.assign(data);
-    auto it = m_data.try_emplace(std::string(key)).first;
-    auto& records = it->second;
-    const DataRecord* current = record.get();
-    if (records.empty() || timestamp > records.back()->timestamp)
+    auto it = m_data.find(key);
+    if (it == m_data.end())
     {
-        records.push_back(std::move(record));
+        it = m_data.try_emplace(std::string(key)).first;
     }
-    else
+    const bool replaced = it->second.upsert(timestamp, data);
+    if (!persistToStorage || key.empty())
     {
-        auto pos = std::lower_bound(records.begin(), records.end(), timestamp,
-                                    [](const auto& a, std::int64_t b) { return a->timestamp < b; });
-        if ((*pos)->timestamp == timestamp)
+        return;
+    }
+    if (replaced)
+    {
+        auto doc = m_flushing.find(it->first);
+        if (doc != m_flushing.end())
         {
-            auto doc = m_flushing.find(it->first);
-            if (doc != m_flushing.end())
+            auto pending = doc->second.find(timestamp);
+            if (pending != doc->second.end() && pending->second == PendingState::Waiting)
             {
-                auto pending = doc->second.find(timestamp);
-                if (pending != doc->second.end() && !pending->second.submitted)
-                {
-                    // Keep the row's place in this pass even on frequent overwrites.
-                    pending->second.record = current;
-                    *pos = std::move(record);
-                    return;
-                }
-                // A submitted snapshot is immutable. Its completion must not
-                // acknowledge this newer version, which goes into m_dirty.
-                forget(m_flushing, it->first, timestamp, timestamp);
+                return; // the current pass will read the replacement
             }
-            *pos = std::move(record);
-        }
-        else
-        {
-            records.insert(pos, std::move(record));
+            // Completion of a submitted snapshot must not acknowledge a newer write.
+            forget(m_flushing, it->first, timestamp, timestamp);
         }
     }
-
-    if (persistToStorage && !key.empty())
-    {
-        auto& pending = m_dirty[it->first];
-        pending.insert_or_assign(pending.end(), timestamp, PendingRecord{current});
-    }
+    auto& pending = m_dirty[it->first];
+    pending.insert_or_assign(pending.end(), timestamp, PendingState::Waiting);
 }
 
 DataRecord* Collection::getLatestRecordForDocument(std::string_view key, std::int64_t timestamp)
 {
-    auto it = m_data.find(std::string(key));
-    if (it == m_data.end())
-    {
-        return nullptr;
-    }
-
-    const int index = getLatestRecordIndex(it->second, timestamp);
-    return index == -1 ? nullptr : it->second[index].get();
+    auto it = m_data.find(key);
+    return it == m_data.end() ? nullptr : it->second.latest(timestamp);
 }
 
 DataRecord* Collection::getEarliestRecordForDocument(std::string_view key, std::int64_t timestamp)
 {
-    auto it = m_data.find(std::string(key));
+    auto it = m_data.find(key);
     if (it == m_data.end())
     {
         return nullptr;
     }
-
-    const int index = getEarliestRecordIndex(it->second, timestamp);
-    return index == -1 ? nullptr : it->second[index].get();
+    auto rows = it->second.blockFrom(timestamp);
+    return rows.empty() ? nullptr : &rows.front();
 }
 
 Collection::RecordMap Collection::getAllRecords(std::int64_t timestamp,
@@ -169,43 +144,27 @@ Collection::RecordMap Collection::getAllRecords(std::int64_t timestamp,
                                                 const std::regex* filterRegex)
 {
     RecordMap result;
+    const auto appendLatest = [&](const std::string& doc, RecordSeries& series) {
+        auto* record = series.latest(timestamp);
+        if (record && (from == 0 || record->timestamp >= from) &&
+            recordPassesPredicates(record, where, filter, whereRegex, filterRegex))
+        {
+            result.emplace(doc, record);
+        }
+    };
     if (keyRegex != nullptr || key.empty())
     {
-        for (const auto& [docKey, records] : m_data)
+        for (auto& [doc, series] : m_data)
         {
-            if (keyRegex != nullptr && !regexMatches(keyRegex, docKey))
+            if (keyRegex == nullptr || regexMatches(keyRegex, doc))
             {
-                continue;
-            }
-            const int index = getLatestRecordIndex(records, timestamp);
-            if (index != -1)
-            {
-                DataRecord* record = records[index].get();
-                if ((from == 0 || record->timestamp >= from) &&
-                    recordPassesPredicates(record, where, filter, whereRegex, filterRegex))
-                {
-                    result.emplace(docKey, record);
-                }
+                appendLatest(doc, series);
             }
         }
     }
-    else
+    else if (auto it = m_data.find(key); it != m_data.end())
     {
-        auto it = m_data.find(std::string(key));
-        if (it == m_data.end())
-        {
-            return result;
-        }
-        const int index = getLatestRecordIndex(it->second, timestamp);
-        if (index != -1)
-        {
-            DataRecord* record = it->second[index].get();
-            if ((from == 0 || record->timestamp >= from) &&
-                recordPassesPredicates(record, where, filter, whereRegex, filterRegex))
-            {
-                result.emplace(std::string(key), record);
-            }
-        }
+        appendLatest(it->first, it->second);
     }
     return result;
 }
@@ -213,23 +172,15 @@ Collection::RecordMap Collection::getAllRecords(std::int64_t timestamp,
 Collection::SessionMap Collection::getSessionData(std::int64_t from, std::int64_t to)
 {
     SessionMap result;
-    for (const auto& [key, records] : m_data)
+    if (from > to)
     {
-        if (from > to)
+        return result;
+    }
+    for (auto& [key, series] : m_data)
+    {
+        if (series.overlaps(from, to))
         {
-            continue;
-        }
-        const int startIndex = getEarliestRecordIndex(records, from);
-        const int endIndex = getLatestRecordIndex(records, to);
-        if (startIndex == -1 || endIndex == -1)
-        {
-            continue;
-        }
-        auto& target = result[key];
-        target.reserve(static_cast<std::size_t>(endIndex - startIndex + 1));
-        for (int i = startIndex; i <= endIndex; ++i)
-        {
-            target.push_back(records[i].get());
+            result.emplace(key, series.select(from, to));
         }
     }
     return result;
@@ -246,54 +197,30 @@ Collection::RecordList Collection::getAllRecordsForDocument(std::string_view key
                                                             const std::regex* filterRegex)
 {
     RecordList result;
-    auto it = m_data.find(std::string(key));
+    auto it = m_data.find(key);
     if (it == m_data.end() || from > to)
     {
         return result;
     }
 
-    const int startIndex = getEarliestRecordIndex(it->second, from);
-    const int endIndex = getLatestRecordIndex(it->second, to);
-    if (startIndex == -1 || endIndex == -1)
+    if (where.empty() && filter.empty() && !whereRegex && !filterRegex)
     {
-        return result;
+        return it->second.select(from, to, reverse, limit);
     }
 
-    const auto appendIfMatches = [&](DataRecord* record) {
-        if (recordPassesPredicates(record, where, filter, whereRegex, filterRegex))
+    it->second.visit(from, to, reverse, [&](DataRecord& record) {
+        if (recordPassesPredicates(&record, where, filter, whereRegex, filterRegex))
         {
-            result.push_back(record);
+            result.push_back(&record);
         }
-    };
-
-    if (reverse)
-    {
-        for (int i = endIndex; i >= startIndex; --i)
-        {
-            appendIfMatches(it->second[i].get());
-            if (limit > 0 && static_cast<std::int64_t>(result.size()) >= limit)
-            {
-                break;
-            }
-        }
-        return result;
-    }
-
-    for (int i = startIndex; i <= endIndex; ++i)
-    {
-        appendIfMatches(it->second[i].get());
-        if (limit > 0 && static_cast<std::int64_t>(result.size()) >= limit)
-        {
-            break;
-        }
-    }
-
+        return limit <= 0 || static_cast<std::int64_t>(result.size()) < limit;
+    });
     return result;
 }
 
 void Collection::clearDocument(std::string_view key)
 {
-    auto it = m_data.find(std::string(key));
+    auto it = m_data.find(key);
     if (it != m_data.end())
     {
         m_dirty.erase(it->first);
@@ -308,40 +235,25 @@ void Collection::clearDocument(std::string_view key)
     }
 }
 
-void Collection::deleteRecord(std::string_view key, std::int64_t ts)
+bool Collection::eraseRecords(std::string_view key, std::int64_t from, std::int64_t to)
 {
-    auto it = m_data.find(std::string(key));
-    if (it == m_data.end())
+    auto it = m_data.find(key);
+    if (it == m_data.end() || !it->second.erase(from, to))
     {
-        return;
+        return false;
     }
-    auto& records = it->second;
-    auto vecIt = std::lower_bound(records.begin(), records.end(), ts,
-                                  [](const std::unique_ptr<DataRecord>& a, std::int64_t b)
-                                  {
-                                      return a->timestamp < b;
-                                  });
-    if (vecIt == records.end() || (*vecIt)->timestamp != ts)
-    {
-        return;
-    }
-
-    forget(m_dirty, it->first, ts, ts);
-    forget(m_flushing, it->first, ts, ts);
-    records.erase(vecIt);
-    if (records.empty())
+    forget(m_dirty, it->first, from, to);
+    forget(m_flushing, it->first, from, to);
+    if (it->second.empty())
     {
         m_data.erase(it);
     }
-    else if (records.size() * 3 < records.capacity())
-    {
-        RecordVector compacted;
-        compacted.reserve(records.size());
-        std::move(records.begin(), records.end(), std::back_inserter(compacted));
-        records.swap(compacted);
-    }
+    return true;
+}
 
-    if (m_storage != nullptr)
+void Collection::deleteRecord(std::string_view key, std::int64_t ts)
+{
+    if (eraseRecords(key, ts, ts) && m_storage != nullptr)
     {
         m_storage->deleteRecord(m_name, key, ts);
     }
@@ -349,83 +261,10 @@ void Collection::deleteRecord(std::string_view key, std::int64_t ts)
 
 void Collection::deleteRecordsInRange(std::string_view key, std::int64_t fromTs, std::int64_t toTs)
 {
-    auto it = m_data.find(std::string(key));
-    if (it == m_data.end())
-    {
-        return;
-    }
-    auto& records = it->second;
-    
-    auto beginIt = std::lower_bound(records.begin(), records.end(), fromTs,
-                                    [](const std::unique_ptr<DataRecord>& a, std::int64_t b)
-                                    {
-                                        return a->timestamp < b;
-                                    });
-    auto endIt = std::upper_bound(records.begin(), records.end(), toTs,
-                                  [](std::int64_t b, const std::unique_ptr<DataRecord>& a)
-                                  {
-                                      return b < a->timestamp;
-                                  });
-
-    if (beginIt == records.end() || beginIt >= endIt)
-    {
-        return;
-    }
-
-    forget(m_dirty, it->first, fromTs, toTs);
-    forget(m_flushing, it->first, fromTs, toTs);
-    records.erase(beginIt, endIt);
-    if (records.empty())
-    {
-        m_data.erase(it);
-    }
-    else
-    {
-        records.shrink_to_fit();
-    }
-
-    if (m_storage != nullptr)
+    if (eraseRecords(key, fromTs, toTs) && m_storage != nullptr)
     {
         m_storage->deleteRecordsInRange(m_name, key, fromTs, toTs);
     }
-}
-
-int Collection::getLatestRecordIndex(const RecordVector& records, std::int64_t timestamp) const
-{
-    if (records.empty())
-    {
-        return -1;
-    }
-
-    auto vecIt = std::upper_bound(records.begin(), records.end(), timestamp,
-                                  [](std::int64_t b, const std::unique_ptr<DataRecord>& a)
-                                  {
-                                      return b < a->timestamp;
-                                  });
-
-    if (vecIt == records.begin())
-    {
-        return records.front()->timestamp > timestamp ? -1 : 0;
-    }
-
-    --vecIt;
-    return static_cast<int>(vecIt - records.begin());
-}
-
-int Collection::getEarliestRecordIndex(const RecordVector& records, std::int64_t timestamp) const
-{
-    if (records.empty())
-    {
-        return -1;
-    }
-
-    auto vecIt = std::lower_bound(records.begin(), records.end(), timestamp,
-                                  [](const std::unique_ptr<DataRecord>& a, std::int64_t b)
-                                  {
-                                      return a->timestamp < b;
-                                  });
-
-    return vecIt == records.end() ? -1 : static_cast<int>(vecIt - records.begin());
 }
 
 void Collection::setValueForKey(std::string_view key, std::string_view value)
@@ -581,16 +420,28 @@ Collection::FlushBatch Collection::beginFlush()
     std::size_t bytes = 0;
     for (auto& [doc, records] : m_flushing)
     {
+        auto& series = m_data.at(doc);
+        std::span<const DataRecord> next;
         for (auto& [ts, pending] : records)
         {
-            const auto& data = pending.record->data;
+            // Ordered inserts usually need just one lookup per block.
+            if (next.empty() || next.front().timestamp != ts)
+            {
+                next = series.blockFrom(ts);
+                if (next.empty() || next.front().timestamp != ts)
+                {
+                    throw std::logic_error("Missing dirty record");
+                }
+            }
+            const auto& data = next.front().data;
             const auto size = doc.size() + data.size();
             if (rows->size() == batchRows || (!rows->empty() && bytes + size > batchBytes))
             {
                 return {rows, m_storage->upsertRecords(m_name, rows)};
             }
             rows->push_back({doc, ts, data});
-            pending.submitted = true;
+            pending = PendingState::Submitted;
+            next = next.subspan(1);
             bytes += size;
         }
     }
@@ -621,13 +472,13 @@ void Collection::finishFlush(const FlushBatch& batch, const SqliteStorage::Write
         }
         if (i >= result.processed)
         {
-            it->second.submitted = false;
+            it->second = PendingState::Waiting;
             continue;
         }
         if (retry)
         {
             // Defer only this row. Do not select it again in the current pass.
-            it->second.submitted = false;
+            it->second = PendingState::Waiting;
             m_dirty[row.document].insert(pending.extract(it));
         }
         else

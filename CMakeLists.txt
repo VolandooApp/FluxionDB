@@ -62,6 +62,7 @@ add_executable(fluxiondb
     src/querydocument.cpp
     src/querysessions.cpp
     src/querysessionsresponse.cpp
+    src/recordseries.cpp
     src/sqlitestorage.cpp
     src/websocket.cpp
 )
@@ -89,7 +90,13 @@ target_link_libraries(fluxiondb PRIVATE
 option(BUILD_TESTING "Build the storage regression tests" OFF)
 if(BUILD_TESTING)
     enable_testing()
-    add_executable(storage_tests tests/storage.cpp src/collection.cpp src/flush.cpp src/sqlitestorage.cpp)
+    add_executable(storage_tests
+        tests/storage.cpp
+        src/collection.cpp
+        src/flush.cpp
+        src/recordseries.cpp
+        src/sqlitestorage.cpp
+    )
     target_include_directories(storage_tests PRIVATE src)
     target_link_libraries(storage_tests PRIVATE SQLite::SQLite3 Threads::Threads)
     add_test(NAME storage COMMAND storage_tests)

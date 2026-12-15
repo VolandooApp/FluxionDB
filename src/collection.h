@@ -2,6 +2,7 @@
 #define COLLECTION_H
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <regex>
@@ -10,7 +11,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "datarecord.h"
+#include "recordseries.h"
 #include "sqlitestorage.h"
 
 void appendJsonEscapedUtf8(std::string& out, std::string_view data);
@@ -79,23 +80,26 @@ public:
     }
 
 private:
-    using RecordVector = std::vector<std::unique_ptr<DataRecord>>;
-
     void insertInternal(std::int64_t timestamp, std::string_view key, std::string_view data, bool persistToStorage);
-    int getLatestRecordIndex(const RecordVector& records, std::int64_t timestamp) const;
-    int getEarliestRecordIndex(const RecordVector& records, std::int64_t timestamp) const;
+    bool eraseRecords(std::string_view key, std::int64_t from, std::int64_t to);
+
+    // Look up an existing history without allocating a copy of the document name.
+    struct DocumentHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view key) const noexcept
+        {
+            return std::hash<std::string_view>{}(key);
+        }
+    };
 
     std::string m_name;
-    std::unordered_map<std::string, RecordVector> m_data;
+    std::unordered_map<std::string, RecordSeries, DocumentHash, std::equal_to<>> m_data;
     std::unordered_map<std::string, std::string> m_key_value;
     SqliteStorage* m_storage = nullptr;
-    // Unique pointers keep records stable across vector growth. Each record
-    // belongs to at most one index. Unsubmitted rows can still be updated.
-    struct PendingRecord {
-        const DataRecord* record;
-        bool submitted = false;
-    };
-    using DirtyIndex = std::unordered_map<std::string, std::map<std::int64_t, PendingRecord>>;
+    // Series edits can relocate records. Resolve their timestamps under the
+    // server lock when constructing the immutable batch sent to the writer.
+    enum class PendingState { Waiting, Submitted };
+    using DirtyIndex = std::unordered_map<std::string, std::map<std::int64_t, PendingState>>;
     static void forget(DirtyIndex& index, const std::string& doc, std::int64_t from, std::int64_t to);
     DirtyIndex m_dirty;
     DirtyIndex m_flushing;
