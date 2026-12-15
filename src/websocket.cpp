@@ -162,16 +162,66 @@ void WebSocket::stopFlushThread()
 
 void WebSocket::flushToDisk()
 {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_storage == nullptr)
+    if (!m_storage)
     {
         return;
     }
 
-    for (auto& [key, value] : m_databases)
+    // Limit this pass to the work present at its start, even under constant inserts.
+    std::vector<std::string> pending;
     {
-        (void)key;
-        value->flushToDisk();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (const auto& [name, collection] : m_databases)
+        {
+            if (collection->startFlushPass())
+            {
+                pending.push_back(name);
+            }
+        }
+    }
+
+    for (const auto& name : pending)
+    {
+        const auto startedAt = std::chrono::steady_clock::now();
+        std::size_t written = 0;
+        while (true)
+        {
+            std::unique_lock<std::mutex> lock(m_mutex);
+            auto* collection = collectionFor(name, false);
+            if (!collection)
+            {
+                break;
+            }
+            auto batch = collection->beginFlush();
+            if (!batch.rows)
+            {
+                break;
+            }
+            lock.unlock();
+            const bool committed = batch.completion.get();
+            if (!committed)
+            {
+                std::cerr << "Failed to flush collection " << name << "; will retry\n";
+                break;
+            }
+            written += batch.rows->size();
+            lock.lock();
+            // The original collection may have been dropped while SQLite ran.
+            if (auto* current = collectionFor(name, false))
+            {
+                current->confirmFlush(batch);
+            }
+            lock.unlock();
+        }
+        if (written > 0)
+        {
+            const auto elapsed = std::chrono::steady_clock::now() - startedAt;
+            const auto stats = m_storage->queueStats();
+            std::cerr << "Flushed " << written << " records to SQLite for collection " << name
+                      << " in " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+                      << " ms queuedJobs=" << stats.jobs << " queuedBytes=" << stats.bytes
+                      << " totalQueueWaits=" << stats.waits << '\n';
+        }
     }
     m_storage->checkpointWal(false);
 }

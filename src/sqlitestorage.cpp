@@ -10,7 +10,7 @@ namespace {
 
 class Statement {
 public:
-    Statement(sqlite3* db, std::string_view sql) : m_db(db)
+    Statement(sqlite3* db, std::string_view sql)
     {
         if (sqlite3_prepare_v2(db, sql.data(), static_cast<int>(sql.size()), &m_stmt, nullptr) != SQLITE_OK)
         {
@@ -30,7 +30,6 @@ public:
     explicit operator bool() const { return m_stmt != nullptr; }
 
 private:
-    sqlite3* m_db = nullptr;
     sqlite3_stmt* m_stmt = nullptr;
 };
 
@@ -63,14 +62,10 @@ void logDeleteIfSignificant(std::string_view operation,
 
 } // namespace
 
-struct SqliteStorage::WriteJob {
-    std::function<bool()> operation;
-    bool waitForCompletion = false;
-    bool done = false;
-    bool result = false;
-    std::mutex mutex;
-    std::condition_variable cv;
-};
+SqliteStorage::SqliteStorage(std::size_t maxJobs, std::size_t maxBytes)
+    : m_maxJobs(std::max<std::size_t>(1, maxJobs)), m_maxBytes(maxBytes)
+{
+}
 
 SqliteStorage::~SqliteStorage()
 {
@@ -167,87 +162,99 @@ std::vector<std::string> SqliteStorage::collections() const
     return result;
 }
 
-std::vector<SqliteStorage::StoredRecord> SqliteStorage::fetchRecords(std::string_view collection) const
+bool SqliteStorage::forEachRecord(std::string_view collection, const RecordVisitor& visit) const
 {
-    std::vector<StoredRecord> rows;
-    if (m_db == nullptr)
+    if (!m_db)
     {
-        return rows;
+        return false;
     }
-
     Statement stmt(m_db, "SELECT doc, ts, data FROM records WHERE collection = ? ORDER BY ts ASC");
     if (!stmt)
     {
         logError("Failed to prepare fetch records");
-        return rows;
+        return false;
     }
-    bindText(stmt.get(), 1, collection);
-
-    while (sqlite3_step(stmt.get()) == SQLITE_ROW)
+    if (!bindText(stmt.get(), 1, collection))
     {
-        StoredRecord record;
-        record.document = columnText(stmt.get(), 0);
-        record.timestamp = sqlite3_column_int64(stmt.get(), 1);
-        record.data = columnText(stmt.get(), 2);
-        rows.push_back(std::move(record));
+        return false;
     }
-    return rows;
+    int rc;
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW)
+    {
+        visit(columnView(stmt.get(), 0), sqlite3_column_int64(stmt.get(), 1), columnView(stmt.get(), 2));
+    }
+    return rc == SQLITE_DONE;
 }
 
-std::vector<SqliteStorage::StoredKeyValue> SqliteStorage::fetchKeyValues(std::string_view collection) const
+bool SqliteStorage::forEachKeyValue(std::string_view collection, const KeyValueVisitor& visit) const
 {
-    std::vector<StoredKeyValue> rows;
-    if (m_db == nullptr)
+    if (!m_db)
     {
-        return rows;
+        return false;
     }
-
     Statement stmt(m_db, "SELECT key, value FROM key_values WHERE collection = ?");
     if (!stmt)
     {
         logError("Failed to prepare fetch key values");
-        return rows;
+        return false;
     }
-    bindText(stmt.get(), 1, collection);
-
-    while (sqlite3_step(stmt.get()) == SQLITE_ROW)
-    {
-        rows.push_back({columnText(stmt.get(), 0), columnText(stmt.get(), 1)});
-    }
-    return rows;
-}
-
-bool SqliteStorage::enqueueWrite(std::function<bool()> operation, bool waitForCompletion)
-{
-    if (operation == nullptr)
+    if (!bindText(stmt.get(), 1, collection))
     {
         return false;
     }
-
-    auto job = std::make_shared<WriteJob>();
-    job->operation = std::move(operation);
-    job->waitForCompletion = waitForCompletion;
-
+    int rc;
+    while ((rc = sqlite3_step(stmt.get())) == SQLITE_ROW)
     {
-        std::lock_guard<std::mutex> lock(m_writeMutex);
-        if (!m_acceptingWrites)
-        {
-            return false;
-        }
-        m_writeQueue.push_back(job);
+        visit(columnView(stmt.get(), 0), columnView(stmt.get(), 1));
     }
-    m_writeCv.notify_one();
+    return rc == SQLITE_DONE;
+}
 
+SqliteStorage::QueueStats SqliteStorage::queueStats()
+{
+    std::lock_guard<std::mutex> lock(m_writeMutex);
+    return {m_writeQueue.size(), m_queuedBytes, m_queueWaits};
+}
+
+bool SqliteStorage::submitWrite(std::function<bool()> operation, std::size_t bytes,
+                                std::unique_ptr<std::promise<bool>> completion)
+{
+    std::unique_lock<std::mutex> lock(m_writeMutex);
+    // Allow a single oversized operation to progress even with a small configured budget.
+    const auto hasSpace = [&]() {
+        return !m_acceptingWrites || m_writeQueue.empty() ||
+               (m_writeQueue.size() < m_maxJobs && bytes <= m_maxBytes && m_queuedBytes <= m_maxBytes - bytes);
+    };
+    if (!hasSpace())
+    {
+        ++m_queueWaits;
+        m_spaceCv.wait(lock, hasSpace);
+    }
+    if (!m_acceptingWrites)
+    {
+        if (completion)
+        {
+            completion->set_value(false);
+        }
+        return false;
+    }
+    m_writeQueue.push_back({std::move(operation), std::move(completion), bytes});
+    m_queuedBytes += bytes;
+    lock.unlock();
+    m_writeCv.notify_one();
+    return true;
+}
+
+bool SqliteStorage::enqueueWrite(std::function<bool()> operation, bool waitForCompletion, std::size_t bytes)
+{
     if (!waitForCompletion)
     {
-        return true;
+        return submitWrite(std::move(operation), bytes, nullptr);
     }
-
-    std::unique_lock<std::mutex> lock(job->mutex);
-    job->cv.wait(lock, [&job]() {
-        return job->done;
-    });
-    return job->result;
+    auto completion = std::make_unique<std::promise<bool>>();
+    auto result = completion->get_future();
+    submitWrite(std::move(operation), bytes, std::move(completion));
+    return result.get();
 }
 
 void SqliteStorage::startWriteThread()
@@ -275,6 +282,7 @@ void SqliteStorage::stopWriteThread()
         m_writeStopping = true;
     }
     m_writeCv.notify_all();
+    m_spaceCv.notify_all();
 
     if (m_writeThread.joinable())
     {
@@ -284,9 +292,11 @@ void SqliteStorage::stopWriteThread()
 
 void SqliteStorage::writeLoop()
 {
+    constexpr std::size_t maxDeleteBatch = 256;
+    std::vector<WriteJob> jobs;
     while (true)
     {
-        std::shared_ptr<WriteJob> job;
+        jobs.clear();
         {
             std::unique_lock<std::mutex> lock(m_writeMutex);
             m_writeCv.wait(lock, [this]() {
@@ -298,14 +308,28 @@ void SqliteStorage::writeLoop()
                 return;
             }
 
-            job = m_writeQueue.front();
-            m_writeQueue.pop_front();
+            // Only deletes are fire-and-forget. Keep each synchronous operation
+            // and record batch as a FIFO boundary.
+            do
+            {
+                m_queuedBytes -= m_writeQueue.front().bytes;
+                jobs.push_back(std::move(m_writeQueue.front()));
+                m_writeQueue.pop_front();
+            } while (!jobs.front().completion && jobs.size() < maxDeleteBatch &&
+                     !m_writeQueue.empty() && !m_writeQueue.front().completion);
         }
 
+        m_spaceCv.notify_all();
+        auto& job = jobs.front();
         bool result = false;
         try
         {
-            result = job->operation();
+            if (jobs.size() > 1)
+            {
+                runDeletes(jobs);
+                continue;
+            }
+            result = job.operation();
         }
         catch (const std::exception& error)
         {
@@ -316,59 +340,91 @@ void SqliteStorage::writeLoop()
             std::cerr << "SQLite write job failed with unknown error\n";
         }
 
-        if (job->waitForCompletion)
+        // Exceptions in a transaction must not leak it into the next job.
+        if (!result && !sqlite3_get_autocommit(m_db))
         {
-            {
-                std::lock_guard<std::mutex> lock(job->mutex);
-                job->result = result;
-                job->done = true;
-            }
-            job->cv.notify_one();
+            execNow("ROLLBACK;");
+        }
+        if (job.completion)
+        {
+            job.completion->set_value(result);
+        }
+        else if (!result)
+        {
+            logError("Asynchronous SQLite write failed");
         }
     }
 }
 
-bool SqliteStorage::upsertRecord(std::string_view collection, std::string_view document, std::int64_t timestamp, std::string_view data)
+std::future<bool> SqliteStorage::upsertRecords(std::string_view collection, std::shared_ptr<const RecordBatch> rows)
 {
-    const std::string collectionString(collection);
-    const std::string documentString(document);
-    const std::string dataString(data);
-    return enqueueWrite([this, collectionString, documentString, timestamp, dataString]() {
-        return upsertRecordNow(collectionString, documentString, timestamp, dataString);
-    }, true);
+    std::size_t bytes = collection.size() + rows->capacity() * sizeof(StoredRecord);
+    for (const auto& row : *rows)
+    {
+        bytes += row.document.size() + row.data.size();
+    }
+    auto completion = std::make_unique<std::promise<bool>>();
+    auto result = completion->get_future();
+    submitWrite([this, name = std::string(collection), rows = std::move(rows)]() {
+        return upsertRecordsNow(name, *rows);
+    }, bytes, std::move(completion));
+    return result;
 }
 
-bool SqliteStorage::upsertRecordNow(std::string_view collection, std::string_view document, std::int64_t timestamp, std::string_view data)
+void SqliteStorage::runDeletes(const std::vector<WriteJob>& jobs)
 {
-    if (m_db == nullptr)
+    if (execNow("BEGIN IMMEDIATE TRANSACTION;"))
     {
-        return false;
+        if (std::all_of(jobs.begin(), jobs.end(), [](const auto& job) { return job.operation(); }) &&
+            execNow("COMMIT;"))
+        {
+            return;
+        }
+        if (!sqlite3_get_autocommit(m_db))
+        {
+            execNow("ROLLBACK;");
+        }
     }
+
+    // Isolate failures so a single invalid delete cannot discard its neighbors.
+    for (const auto& job : jobs)
+    {
+        if (!job.operation())
+        {
+            logError("Asynchronous SQLite delete failed");
+        }
+    }
+}
+
+bool SqliteStorage::upsertRecordsNow(std::string_view collection, const RecordBatch& rows)
+{
     Statement stmt(m_db, "INSERT OR REPLACE INTO records (ts, collection, doc, data) VALUES (?, ?, ?, ?)");
-    if (!stmt)
+    if (!stmt || !execNow("BEGIN IMMEDIATE TRANSACTION;"))
     {
-        logError("Failed to prepare upsert record");
         return false;
     }
-    sqlite3_bind_int64(stmt.get(), 1, timestamp);
-    bindText(stmt.get(), 2, collection);
-    bindText(stmt.get(), 3, document);
-    bindText(stmt.get(), 4, data);
-    if (!stepDone(stmt.get()))
+    // The entire transaction is one FIFO job. No delete can run between its rows.
+    bool ok = bindText(stmt.get(), 2, collection);
+    for (const auto& row : rows)
     {
-        logError("Failed to upsert record");
-        return false;
+        if (!ok || sqlite3_bind_int64(stmt.get(), 1, row.timestamp) != SQLITE_OK ||
+            !bindText(stmt.get(), 3, row.document) || !bindText(stmt.get(), 4, row.data) ||
+            !stepDone(stmt.get()) ||
+            sqlite3_reset(stmt.get()) != SQLITE_OK)
+        {
+            logError("Failed to upsert record batch");
+            ok = false;
+            break;
+        }
     }
-    return true;
+    return ok && execNow("COMMIT;");
 }
 
 bool SqliteStorage::deleteRecord(std::string_view collection, std::string_view document, std::int64_t timestamp)
 {
-    const std::string collectionString(collection);
-    const std::string documentString(document);
-    return enqueueWrite([this, collectionString, documentString, timestamp]() {
+    return enqueueWrite([this, collectionString = std::string(collection), documentString = std::string(document), timestamp]() {
         return deleteRecordNow(collectionString, documentString, timestamp);
-    }, false);
+    }, false, collection.size() + document.size());
 }
 
 bool SqliteStorage::deleteRecordNow(std::string_view collection, std::string_view document, std::int64_t timestamp)
@@ -397,11 +453,9 @@ bool SqliteStorage::deleteRecordNow(std::string_view collection, std::string_vie
 
 bool SqliteStorage::deleteRecordsInRange(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs)
 {
-    const std::string collectionString(collection);
-    const std::string documentString(document);
-    return enqueueWrite([this, collectionString, documentString, fromTs, toTs]() {
+    return enqueueWrite([this, collectionString = std::string(collection), documentString = std::string(document), fromTs, toTs]() {
         return deleteRecordsInRangeNow(collectionString, documentString, fromTs, toTs);
-    }, false);
+    }, false, collection.size() + document.size());
 }
 
 bool SqliteStorage::deleteRecordsInRangeNow(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs)
@@ -431,11 +485,9 @@ bool SqliteStorage::deleteRecordsInRangeNow(std::string_view collection, std::st
 
 bool SqliteStorage::deleteDocument(std::string_view collection, std::string_view document)
 {
-    const std::string collectionString(collection);
-    const std::string documentString(document);
-    return enqueueWrite([this, collectionString, documentString]() {
+    return enqueueWrite([this, collectionString = std::string(collection), documentString = std::string(document)]() {
         return deleteDocumentNow(collectionString, documentString);
-    }, false);
+    }, false, collection.size() + document.size());
 }
 
 bool SqliteStorage::deleteDocumentNow(std::string_view collection, std::string_view document)
@@ -463,10 +515,9 @@ bool SqliteStorage::deleteDocumentNow(std::string_view collection, std::string_v
 
 bool SqliteStorage::deleteCollection(std::string_view collection)
 {
-    const std::string collectionString(collection);
-    return enqueueWrite([this, collectionString]() {
+    return enqueueWrite([this, collectionString = std::string(collection)]() {
         return deleteCollectionNow(collectionString);
-    }, false);
+    }, false, collection.size());
 }
 
 bool SqliteStorage::deleteCollectionNow(std::string_view collection)
@@ -508,12 +559,9 @@ bool SqliteStorage::deleteCollectionNow(std::string_view collection)
 
 bool SqliteStorage::upsertKeyValue(std::string_view collection, std::string_view key, std::string_view value)
 {
-    const std::string collectionString(collection);
-    const std::string keyString(key);
-    const std::string valueString(value);
-    return enqueueWrite([this, collectionString, keyString, valueString]() {
+    return enqueueWrite([this, collectionString = std::string(collection), keyString = std::string(key), valueString = std::string(value)]() {
         return upsertKeyValueNow(collectionString, keyString, valueString);
-    }, true);
+    }, true, collection.size() + key.size() + value.size());
 }
 
 bool SqliteStorage::upsertKeyValueNow(std::string_view collection, std::string_view key, std::string_view value)
@@ -536,11 +584,9 @@ bool SqliteStorage::upsertKeyValueNow(std::string_view collection, std::string_v
 
 bool SqliteStorage::removeKeyValue(std::string_view collection, std::string_view key)
 {
-    const std::string collectionString(collection);
-    const std::string keyString(key);
-    return enqueueWrite([this, collectionString, keyString]() {
+    return enqueueWrite([this, collectionString = std::string(collection), keyString = std::string(key)]() {
         return removeKeyValueNow(collectionString, keyString);
-    }, false);
+    }, false, collection.size() + key.size());
 }
 
 bool SqliteStorage::removeKeyValueNow(std::string_view collection, std::string_view key)
@@ -562,11 +608,9 @@ bool SqliteStorage::removeKeyValueNow(std::string_view collection, std::string_v
 
 bool SqliteStorage::upsertApiKey(std::string_view key, std::string_view scope, bool deletable)
 {
-    const std::string keyString(key);
-    const std::string scopeString(scope);
-    return enqueueWrite([this, keyString, scopeString, deletable]() {
+    return enqueueWrite([this, keyString = std::string(key), scopeString = std::string(scope), deletable]() {
         return upsertApiKeyNow(keyString, scopeString, deletable);
-    }, true);
+    }, true, key.size() + scope.size());
 }
 
 bool SqliteStorage::upsertApiKeyNow(std::string_view key, std::string_view scope, bool deletable)
@@ -589,10 +633,9 @@ bool SqliteStorage::upsertApiKeyNow(std::string_view key, std::string_view scope
 
 bool SqliteStorage::deleteApiKey(std::string_view key)
 {
-    const std::string keyString(key);
-    return enqueueWrite([this, keyString]() {
+    return enqueueWrite([this, keyString = std::string(key)]() {
         return deleteApiKeyNow(keyString);
-    }, false);
+    }, false, key.size());
 }
 
 bool SqliteStorage::deleteApiKeyNow(std::string_view key)
@@ -671,27 +714,6 @@ bool SqliteStorage::ensureSchema()
            exec("CREATE INDEX IF NOT EXISTS idx_records_doc_ts ON records(doc, ts);");
 }
 
-bool SqliteStorage::beginTransaction()
-{
-    return enqueueWrite([this]() {
-        return execNow("BEGIN IMMEDIATE TRANSACTION;");
-    }, true);
-}
-
-bool SqliteStorage::commitTransaction()
-{
-    return enqueueWrite([this]() {
-        return execNow("COMMIT;");
-    }, true);
-}
-
-void SqliteStorage::rollbackTransaction()
-{
-    (void)enqueueWrite([this]() {
-        return execNow("ROLLBACK;");
-    }, true);
-}
-
 bool SqliteStorage::checkpointWal(bool truncate)
 {
     return enqueueWrite([this, truncate]() {
@@ -754,12 +776,17 @@ void SqliteStorage::logError(std::string_view context) const
     std::cerr << context << ": " << (m_db != nullptr ? sqlite3_errmsg(m_db) : "database is closed") << '\n';
 }
 
-void SqliteStorage::bindText(sqlite3_stmt* stmt, int index, std::string_view value)
+bool SqliteStorage::bindText(sqlite3_stmt* stmt, int index, std::string_view value)
 {
-    sqlite3_bind_text(stmt, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT);
+    return sqlite3_bind_text(stmt, index, value.data(), static_cast<int>(value.size()), SQLITE_TRANSIENT) == SQLITE_OK;
 }
 
 std::string SqliteStorage::columnText(sqlite3_stmt* stmt, int index)
+{
+    return std::string(columnView(stmt, index));
+}
+
+std::string_view SqliteStorage::columnView(sqlite3_stmt* stmt, int index)
 {
     const unsigned char* text = sqlite3_column_text(stmt, index);
     const int bytes = sqlite3_column_bytes(stmt, index);
@@ -767,5 +794,5 @@ std::string SqliteStorage::columnText(sqlite3_stmt* stmt, int index)
     {
         return {};
     }
-    return std::string(reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes));
+    return {reinterpret_cast<const char*>(text), static_cast<std::size_t>(bytes)};
 }

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <sqlite3.h>
@@ -23,11 +24,9 @@ public:
         std::string data;
     };
 
-    struct StoredKeyValue
-    {
-        std::string key;
-        std::string value;
-    };
+    using RecordBatch = std::vector<StoredRecord>;
+    using RecordVisitor = std::function<void(std::string_view, std::int64_t, std::string_view)>;
+    using KeyValueVisitor = std::function<void(std::string_view, std::string_view)>;
 
     struct ApiKeyRow
     {
@@ -36,7 +35,7 @@ public:
         bool deletable = false;
     };
 
-    SqliteStorage() = default;
+    explicit SqliteStorage(std::size_t maxJobs = 4096, std::size_t maxBytes = 16 * 1024 * 1024);
     ~SqliteStorage();
 
     bool initialize(std::string_view dataFolder);
@@ -44,10 +43,11 @@ public:
     bool isOpen() const;
 
     std::vector<std::string> collections() const;
-    std::vector<StoredRecord> fetchRecords(std::string_view collection) const;
-    std::vector<StoredKeyValue> fetchKeyValues(std::string_view collection) const;
+    // Views refer to SQLite's current row and expire when the visitor returns.
+    bool forEachRecord(std::string_view collection, const RecordVisitor& visit) const;
+    bool forEachKeyValue(std::string_view collection, const KeyValueVisitor& visit) const;
 
-    bool upsertRecord(std::string_view collection, std::string_view document, std::int64_t timestamp, std::string_view data);
+    std::future<bool> upsertRecords(std::string_view collection, std::shared_ptr<const RecordBatch> rows);
     bool deleteRecord(std::string_view collection, std::string_view document, std::int64_t timestamp);
     bool deleteRecordsInRange(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs);
     bool deleteDocument(std::string_view collection, std::string_view document);
@@ -58,23 +58,35 @@ public:
     bool upsertApiKey(std::string_view key, std::string_view scope, bool deletable);
     bool deleteApiKey(std::string_view key);
     std::vector<ApiKeyRow> fetchApiKeys() const;
-    bool beginTransaction();
-    bool commitTransaction();
-    void rollbackTransaction();
     bool checkpointWal(bool truncate);
 
+    struct QueueStats {
+        std::size_t jobs;
+        std::size_t bytes;
+        std::size_t waits;
+    };
+    QueueStats queueStats();
+
 private:
-    struct WriteJob;
+    friend struct StorageTestAccess;
+
+    struct WriteJob {
+        std::function<bool()> operation;
+        std::unique_ptr<std::promise<bool>> completion;
+        std::size_t bytes;
+    };
 
     bool ensureSchema();
     bool exec(std::string_view sql) const;
-    bool enqueueWrite(std::function<bool()> operation, bool waitForCompletion);
+    bool enqueueWrite(std::function<bool()> operation, bool waitForCompletion, std::size_t bytes = 0);
+    bool submitWrite(std::function<bool()> operation, std::size_t bytes, std::unique_ptr<std::promise<bool>> completion);
     void startWriteThread();
     void stopWriteThread();
     void writeLoop();
+    void runDeletes(const std::vector<WriteJob>& jobs);
     void logError(std::string_view context) const;
 
-    bool upsertRecordNow(std::string_view collection, std::string_view document, std::int64_t timestamp, std::string_view data);
+    bool upsertRecordsNow(std::string_view collection, const RecordBatch& rows);
     bool deleteRecordNow(std::string_view collection, std::string_view document, std::int64_t timestamp);
     bool deleteRecordsInRangeNow(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs);
     bool deleteDocumentNow(std::string_view collection, std::string_view document);
@@ -86,15 +98,21 @@ private:
     bool execNow(std::string_view sql) const;
     bool checkpointWalNow(bool truncate);
 
-    static void bindText(sqlite3_stmt* stmt, int index, std::string_view value);
+    static bool bindText(sqlite3_stmt* stmt, int index, std::string_view value);
+    static std::string_view columnView(sqlite3_stmt* stmt, int index);
     static std::string columnText(sqlite3_stmt* stmt, int index);
 
     sqlite3* m_db = nullptr;
     std::string m_dbFilePath;
     std::thread m_writeThread;
-    std::deque<std::shared_ptr<WriteJob>> m_writeQueue;
+    const std::size_t m_maxJobs;
+    const std::size_t m_maxBytes;
+    std::size_t m_queuedBytes = 0;
+    std::size_t m_queueWaits = 0;
+    std::deque<WriteJob> m_writeQueue;
     std::mutex m_writeMutex;
     std::condition_variable m_writeCv;
+    std::condition_variable m_spaceCv;
     bool m_writeStopping = false;
     bool m_acceptingWrites = false;
 };
