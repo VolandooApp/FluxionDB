@@ -126,7 +126,14 @@ WebSocket::WebSocket(std::string masterKey, std::string dataFolder, int flushInt
 WebSocket::~WebSocket()
 {
     stopFlushThread();
-    flushToDisk();
+    flushToDisk(true);
+    for (const auto& [name, collection] : m_databases)
+    {
+        if (const auto count = collection->unpersistedCount())
+        {
+            std::cerr << "Shutdown: unpersisted records=" << count << " collection=" << name << '\n';
+        }
+    }
 }
 
 void WebSocket::startFlushThread()
@@ -160,7 +167,7 @@ void WebSocket::stopFlushThread()
     }
 }
 
-void WebSocket::flushToDisk()
+void WebSocket::flushToDisk(bool shutdown)
 {
     if (!m_storage)
     {
@@ -192,26 +199,32 @@ void WebSocket::flushToDisk()
             {
                 break;
             }
-            auto batch = collection->beginFlush();
+            auto batch = collection->beginFlush(shutdown);
             if (!batch.rows)
             {
                 break;
             }
             lock.unlock();
-            const bool committed = batch.completion.get();
-            if (!committed)
-            {
-                std::cerr << "Failed to flush collection " << name << "; will retry\n";
-                break;
-            }
-            written += batch.rows->size();
+            const auto result = batch.completion.get();
+            written += result.written();
             lock.lock();
             // The original collection may have been dropped while SQLite ran.
             if (auto* current = collectionFor(name, false))
             {
-                current->confirmFlush(batch);
+                current->finishFlush(batch, result);
             }
             lock.unlock();
+            if (!result.rejected.empty())
+            {
+                const auto& first = batch.rows->at(result.rejected.front());
+                std::cerr << "SQLite rejected " << result.rejected.size() << " records in collection "
+                          << name << " firstDoc=" << first.document << " firstTs=" << first.timestamp << '\n';
+            }
+            if (!result.ok())
+            {
+                std::cerr << "Failed to flush collection " << name << " sqliteCode=" << result.code << '\n';
+                break;
+            }
         }
         if (written > 0)
         {

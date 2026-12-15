@@ -67,11 +67,12 @@ public:
     // the lock, then finish under the lock. Only one flush runs at a time.
     struct FlushBatch {
         std::shared_ptr<const SqliteStorage::RecordBatch> rows;
-        std::future<bool> completion;
+        std::future<SqliteStorage::WriteResult> completion;
     };
     bool startFlushPass();
-    FlushBatch beginFlush();
-    void confirmFlush(const FlushBatch& batch);
+    FlushBatch beginFlush(bool shutdown = false);
+    void finishFlush(const FlushBatch& batch, const SqliteStorage::WriteResult& result);
+    std::size_t unpersistedCount() const;
     void loadFromDisk();
     bool isEmpty() const {
         return m_data.empty();
@@ -89,8 +90,12 @@ private:
     std::unordered_map<std::string, std::string> m_key_value;
     SqliteStorage* m_storage = nullptr;
     // Unique pointers keep records stable across vector growth. Each record
-    // belongs to at most one index. Writes during a pass go into m_dirty.
-    using DirtyIndex = std::unordered_map<std::string, std::map<std::int64_t, const DataRecord*>>;
+    // belongs to at most one index. Unsubmitted rows can still be updated.
+    struct PendingRecord {
+        const DataRecord* record;
+        bool submitted = false;
+    };
+    using DirtyIndex = std::unordered_map<std::string, std::map<std::int64_t, PendingRecord>>;
     static void forget(DirtyIndex& index, const std::string& doc, std::int64_t from, std::int64_t to);
     DirtyIndex m_dirty;
     DirtyIndex m_flushing;

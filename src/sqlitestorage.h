@@ -8,6 +8,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <sqlite3.h>
 #include <string>
 #include <string_view>
@@ -22,6 +23,17 @@ public:
         std::string document;
         std::int64_t timestamp = 0;
         std::string data;
+    };
+
+    struct WriteResult {
+        int code = SQLITE_ERROR;
+        // The processed prefix contains committed rows and isolated rejections.
+        // On a transaction failure the remaining suffix must stay pending.
+        std::size_t processed = 0;
+        std::vector<std::size_t> rejected;
+
+        bool ok() const { return code == SQLITE_OK; }
+        std::size_t written() const { return processed - rejected.size(); }
     };
 
     using RecordBatch = std::vector<StoredRecord>;
@@ -47,7 +59,8 @@ public:
     bool forEachRecord(std::string_view collection, const RecordVisitor& visit) const;
     bool forEachKeyValue(std::string_view collection, const KeyValueVisitor& visit) const;
 
-    std::future<bool> upsertRecords(std::string_view collection, std::shared_ptr<const RecordBatch> rows);
+    std::future<WriteResult> upsertRecords(std::string_view collection, std::shared_ptr<const RecordBatch> rows,
+                                           bool shutdown);
     bool deleteRecord(std::string_view collection, std::string_view document, std::int64_t timestamp);
     bool deleteRecordsInRange(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs);
     bool deleteDocument(std::string_view collection, std::string_view document);
@@ -71,22 +84,24 @@ private:
     friend struct StorageTestAccess;
 
     struct WriteJob {
-        std::function<bool()> operation;
-        std::unique_ptr<std::promise<bool>> completion;
+        std::function<WriteResult()> operation;
+        std::unique_ptr<std::promise<WriteResult>> completion;
         std::size_t bytes;
     };
 
     bool ensureSchema();
     bool exec(std::string_view sql) const;
     bool enqueueWrite(std::function<bool()> operation, bool waitForCompletion, std::size_t bytes = 0);
-    bool submitWrite(std::function<bool()> operation, std::size_t bytes, std::unique_ptr<std::promise<bool>> completion);
+    bool submitWrite(std::function<WriteResult()> operation, std::size_t bytes,
+                     std::unique_ptr<std::promise<WriteResult>> completion);
     void startWriteThread();
     void stopWriteThread();
     void writeLoop();
     void runDeletes(const std::vector<WriteJob>& jobs);
     void logError(std::string_view context) const;
 
-    bool upsertRecordsNow(std::string_view collection, const RecordBatch& rows);
+    WriteResult upsertRecordsNow(std::string_view collection, const RecordBatch& rows, bool shutdown);
+    int writeRecordRange(std::string_view collection, std::span<const StoredRecord> rows);
     bool deleteRecordNow(std::string_view collection, std::string_view document, std::int64_t timestamp);
     bool deleteRecordsInRangeNow(std::string_view collection, std::string_view document, std::int64_t fromTs, std::int64_t toTs);
     bool deleteDocumentNow(std::string_view collection, std::string_view document);

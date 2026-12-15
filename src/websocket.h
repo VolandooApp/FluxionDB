@@ -73,7 +73,7 @@ private:
     using ClientSender = void (*)(void* socket, std::string_view message, bool closeAfterSend);
 
     void processMessage(ClientInfo& client, void* socket, ClientSender sender, std::string_view message);
-    void flushToDisk();
+    void flushToDisk(bool shutdown = false);
     void startFlushThread();
     void stopFlushThread();
 

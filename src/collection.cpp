@@ -105,7 +105,21 @@ void Collection::insertInternal(std::int64_t timestamp, std::string_view key, st
                                     [](const auto& a, std::int64_t b) { return a->timestamp < b; });
         if ((*pos)->timestamp == timestamp)
         {
-            forget(m_flushing, it->first, timestamp, timestamp);
+            auto doc = m_flushing.find(it->first);
+            if (doc != m_flushing.end())
+            {
+                auto pending = doc->second.find(timestamp);
+                if (pending != doc->second.end() && !pending->second.submitted)
+                {
+                    // Keep the row's place in this pass even on frequent overwrites.
+                    pending->second.record = current;
+                    *pos = std::move(record);
+                    return;
+                }
+                // A submitted snapshot is immutable. Its completion must not
+                // acknowledge this newer version, which goes into m_dirty.
+                forget(m_flushing, it->first, timestamp, timestamp);
+            }
             *pos = std::move(record);
         }
         else
@@ -117,7 +131,7 @@ void Collection::insertInternal(std::int64_t timestamp, std::string_view key, st
     if (persistToStorage && !key.empty())
     {
         auto& pending = m_dirty[it->first];
-        pending.insert_or_assign(pending.end(), timestamp, current);
+        pending.insert_or_assign(pending.end(), timestamp, PendingRecord{current});
     }
 }
 
@@ -554,7 +568,7 @@ bool Collection::startFlushPass()
     return !m_flushing.empty();
 }
 
-Collection::FlushBatch Collection::beginFlush()
+Collection::FlushBatch Collection::beginFlush(bool shutdown)
 {
     if (m_flushing.empty())
     {
@@ -565,28 +579,79 @@ Collection::FlushBatch Collection::beginFlush()
     auto rows = std::make_shared<SqliteStorage::RecordBatch>();
     rows->reserve(std::min(batchRows, m_flushing.begin()->second.size()));
     std::size_t bytes = 0;
-    for (const auto& [doc, records] : m_flushing)
+    for (auto& [doc, records] : m_flushing)
     {
-        for (const auto& [ts, record] : records)
+        for (auto& [ts, pending] : records)
         {
-            const auto size = doc.size() + record->data.size();
+            const auto& data = pending.record->data;
+            const auto size = doc.size() + data.size();
             if (rows->size() == batchRows || (!rows->empty() && bytes + size > batchBytes))
             {
-                return {rows, m_storage->upsertRecords(m_name, rows)};
+                return {rows, m_storage->upsertRecords(m_name, rows, shutdown)};
             }
-            rows->push_back({doc, ts, record->data});
+            rows->push_back({doc, ts, data});
+            pending.submitted = true;
             bytes += size;
         }
     }
-    return {rows, m_storage->upsertRecords(m_name, rows)};
+    return {rows, m_storage->upsertRecords(m_name, rows, shutdown)};
 }
 
-void Collection::confirmFlush(const FlushBatch& batch)
+void Collection::finishFlush(const FlushBatch& batch, const SqliteStorage::WriteResult& result)
 {
-    for (const auto& row : *batch.rows)
+    auto rejected = result.rejected.begin();
+    for (std::size_t i = 0; i < batch.rows->size(); ++i)
     {
-        forget(m_flushing, row.document, row.timestamp, row.timestamp);
+        const auto& row = (*batch.rows)[i];
+        const bool retry = rejected != result.rejected.end() && *rejected == i;
+        if (retry)
+        {
+            ++rejected;
+        }
+        auto doc = m_flushing.find(row.document);
+        if (doc == m_flushing.end())
+        {
+            continue;
+        }
+        auto& pending = doc->second;
+        auto it = pending.find(row.timestamp);
+        if (it == pending.end())
+        {
+            continue; // deleted or overwritten after submission
+        }
+        if (i >= result.processed)
+        {
+            it->second.submitted = false;
+            continue;
+        }
+        if (retry)
+        {
+            // Defer only this row. Do not select it again in the current pass.
+            it->second.submitted = false;
+            m_dirty[row.document].insert(pending.extract(it));
+        }
+        else
+        {
+            pending.erase(it);
+        }
+        if (pending.empty())
+        {
+            m_flushing.erase(doc);
+        }
     }
+}
+
+std::size_t Collection::unpersistedCount() const
+{
+    std::size_t count = 0;
+    for (const auto* index : {&m_dirty, &m_flushing})
+    {
+        for (const auto& entry : *index)
+        {
+            count += entry.second.size();
+        }
+    }
+    return count;
 }
 
 void Collection::loadFromDisk()

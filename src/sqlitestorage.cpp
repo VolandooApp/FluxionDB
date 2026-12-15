@@ -4,6 +4,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <iterator>
 #include <unordered_set>
 
 namespace {
@@ -216,8 +217,8 @@ SqliteStorage::QueueStats SqliteStorage::queueStats()
     return {m_writeQueue.size(), m_queuedBytes, m_queueWaits};
 }
 
-bool SqliteStorage::submitWrite(std::function<bool()> operation, std::size_t bytes,
-                                std::unique_ptr<std::promise<bool>> completion)
+bool SqliteStorage::submitWrite(std::function<WriteResult()> operation, std::size_t bytes,
+                                std::unique_ptr<std::promise<WriteResult>> completion)
 {
     std::unique_lock<std::mutex> lock(m_writeMutex);
     // Allow a single oversized operation to progress even with a small configured budget.
@@ -234,7 +235,7 @@ bool SqliteStorage::submitWrite(std::function<bool()> operation, std::size_t byt
     {
         if (completion)
         {
-            completion->set_value(false);
+            completion->set_value(WriteResult{});
         }
         return false;
     }
@@ -247,14 +248,19 @@ bool SqliteStorage::submitWrite(std::function<bool()> operation, std::size_t byt
 
 bool SqliteStorage::enqueueWrite(std::function<bool()> operation, bool waitForCompletion, std::size_t bytes)
 {
+    auto write = [operation = std::move(operation)] {
+        WriteResult result;
+        result.code = operation() ? SQLITE_OK : SQLITE_ERROR;
+        return result;
+    };
     if (!waitForCompletion)
     {
-        return submitWrite(std::move(operation), bytes, nullptr);
+        return submitWrite(std::move(write), bytes, nullptr);
     }
-    auto completion = std::make_unique<std::promise<bool>>();
+    auto completion = std::make_unique<std::promise<WriteResult>>();
     auto result = completion->get_future();
-    submitWrite(std::move(operation), bytes, std::move(completion));
-    return result.get();
+    submitWrite(std::move(write), bytes, std::move(completion));
+    return result.get().ok();
 }
 
 void SqliteStorage::startWriteThread()
@@ -321,7 +327,7 @@ void SqliteStorage::writeLoop()
 
         m_spaceCv.notify_all();
         auto& job = jobs.front();
-        bool result = false;
+        WriteResult result;
         try
         {
             if (jobs.size() > 1)
@@ -341,32 +347,33 @@ void SqliteStorage::writeLoop()
         }
 
         // Exceptions in a transaction must not leak it into the next job.
-        if (!result && !sqlite3_get_autocommit(m_db))
+        if (!result.ok() && !sqlite3_get_autocommit(m_db))
         {
             execNow("ROLLBACK;");
         }
         if (job.completion)
         {
-            job.completion->set_value(result);
+            job.completion->set_value(std::move(result));
         }
-        else if (!result)
+        else if (!result.ok())
         {
             logError("Asynchronous SQLite write failed");
         }
     }
 }
 
-std::future<bool> SqliteStorage::upsertRecords(std::string_view collection, std::shared_ptr<const RecordBatch> rows)
+std::future<SqliteStorage::WriteResult> SqliteStorage::upsertRecords(
+    std::string_view collection, std::shared_ptr<const RecordBatch> rows, bool shutdown)
 {
     std::size_t bytes = collection.size() + rows->capacity() * sizeof(StoredRecord);
     for (const auto& row : *rows)
     {
         bytes += row.document.size() + row.data.size();
     }
-    auto completion = std::make_unique<std::promise<bool>>();
+    auto completion = std::make_unique<std::promise<WriteResult>>();
     auto result = completion->get_future();
-    submitWrite([this, name = std::string(collection), rows = std::move(rows)]() {
-        return upsertRecordsNow(name, *rows);
+    submitWrite([this, name = std::string(collection), rows = std::move(rows), shutdown]() {
+        return upsertRecordsNow(name, *rows, shutdown);
     }, bytes, std::move(completion));
     return result;
 }
@@ -375,7 +382,7 @@ void SqliteStorage::runDeletes(const std::vector<WriteJob>& jobs)
 {
     if (execNow("BEGIN IMMEDIATE TRANSACTION;"))
     {
-        if (std::all_of(jobs.begin(), jobs.end(), [](const auto& job) { return job.operation(); }) &&
+        if (std::all_of(jobs.begin(), jobs.end(), [](const auto& job) { return job.operation().ok(); }) &&
             execNow("COMMIT;"))
         {
             return;
@@ -389,35 +396,81 @@ void SqliteStorage::runDeletes(const std::vector<WriteJob>& jobs)
     // Isolate failures so a single invalid delete cannot discard its neighbors.
     for (const auto& job : jobs)
     {
-        if (!job.operation())
+        if (!job.operation().ok())
         {
             logError("Asynchronous SQLite delete failed");
         }
     }
 }
 
-bool SqliteStorage::upsertRecordsNow(std::string_view collection, const RecordBatch& rows)
+SqliteStorage::WriteResult SqliteStorage::upsertRecordsNow(std::string_view collection,
+                                                           const RecordBatch& rows, bool shutdown)
+{
+    WriteResult result;
+    constexpr int retryDelaysMs[] = {25, 50, 100};
+    std::size_t nextRetry = 0;
+    // Keep retries and splits in this FIFO job so later deletes cannot overtake them.
+    const auto write = [&](auto& self, std::span<const StoredRecord> range) -> bool {
+        for (;;)
+        {
+            result.code = writeRecordRange(collection, range);
+            if (result.ok())
+            {
+                result.processed += range.size();
+                return true;
+            }
+            if (!sqlite3_get_autocommit(m_db) && !execNow("ROLLBACK;"))
+            {
+                return false;
+            }
+            const int error = result.code & 0xff;
+            if (shutdown && (error == SQLITE_BUSY || error == SQLITE_LOCKED) &&
+                nextRetry < std::size(retryDelaysMs))
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(retryDelaysMs[nextRetry++]));
+                continue;
+            }
+            if (result.code == SQLITE_CONSTRAINT_COMMITHOOK ||
+                (error != SQLITE_CONSTRAINT && error != SQLITE_TOOBIG && error != SQLITE_MISMATCH))
+            {
+                return false;
+            }
+            // Only split errors attributable to individual rows. Each successful
+            // subrange commits once, even if a later subrange hits a database error.
+            if (range.size() > 1)
+            {
+                const auto mid = range.size() / 2;
+                return self(self, range.first(mid)) && self(self, range.subspan(mid));
+            }
+            result.rejected.push_back(result.processed);
+            ++result.processed;
+            result.code = SQLITE_OK;
+            return true;
+        }
+    };
+    write(write, rows);
+    return result;
+}
+
+int SqliteStorage::writeRecordRange(std::string_view collection, std::span<const StoredRecord> rows)
 {
     Statement stmt(m_db, "INSERT OR REPLACE INTO records (ts, collection, doc, data) VALUES (?, ?, ?, ?)");
-    if (!stmt || !execNow("BEGIN IMMEDIATE TRANSACTION;"))
+    if (!stmt || sqlite3_exec(m_db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK ||
+        !bindText(stmt.get(), 2, collection))
     {
-        return false;
+        return sqlite3_extended_errcode(m_db);
     }
-    // The entire transaction is one FIFO job. No delete can run between its rows.
-    bool ok = bindText(stmt.get(), 2, collection);
     for (const auto& row : rows)
     {
-        if (!ok || sqlite3_bind_int64(stmt.get(), 1, row.timestamp) != SQLITE_OK ||
+        if (sqlite3_bind_int64(stmt.get(), 1, row.timestamp) != SQLITE_OK ||
             !bindText(stmt.get(), 3, row.document) || !bindText(stmt.get(), 4, row.data) ||
-            !stepDone(stmt.get()) ||
-            sqlite3_reset(stmt.get()) != SQLITE_OK)
+            !stepDone(stmt.get()) || sqlite3_reset(stmt.get()) != SQLITE_OK)
         {
-            logError("Failed to upsert record batch");
-            ok = false;
-            break;
+            return sqlite3_extended_errcode(m_db);
         }
     }
-    return ok && execNow("COMMIT;");
+    return sqlite3_exec(m_db, "COMMIT;", nullptr, nullptr, nullptr) == SQLITE_OK
+        ? SQLITE_OK : sqlite3_extended_errcode(m_db);
 }
 
 bool SqliteStorage::deleteRecord(std::string_view collection, std::string_view document, std::int64_t timestamp)
